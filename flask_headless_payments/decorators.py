@@ -10,6 +10,8 @@ from flask import jsonify, current_app
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 import logging
 
+from flask_headless_payments.errors import error_body
+
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +34,34 @@ def _resolve_user(user_model, identity):
     if isinstance(identity, str) and '@' in identity:
         return user_model.query.filter_by(email=identity).first()
     return user_model.query.get(identity)
+
+
+def _current_user(payment_svc):
+    """(user, error_response) for the signed-in user.
+
+    Uses PaymentSvc's ``current_user_loader`` when one is configured;
+    otherwise the flask-jwt-extended identity (id or email), as before.
+    """
+    loader = getattr(payment_svc, 'current_user_loader', None)
+    if loader is not None:
+        user = loader()
+        if user is None:
+            return None, (jsonify(error_body('unauthorized', 'Sign in to continue')), 401)
+        return user, None
+    verify_jwt_in_request()
+    user = _resolve_user(payment_svc.user_model, get_jwt_identity())
+    if user is None:
+        return None, (jsonify(error_body('user_not_found', 'User not found')), 404)
+    return user, None
+
+
+def _service():
+    payment_svc = current_app.extensions.get('paymentsvc')
+    if not payment_svc:
+        logger.error("PaymentSvc not initialized")
+        return None, (jsonify(error_body('service_unavailable', 'Payment service not available',
+                                         retryable=True)), 500)
+    return payment_svc, None
 
 
 def _has_access(user) -> bool:
@@ -63,39 +93,25 @@ def requires_plan(*allowed_plans):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            # Verify JWT first
-            verify_jwt_in_request()
-            
-            # Get current user ID from JWT
-            user_id = get_jwt_identity()
-            
-            # Get payment service from app extensions
-            payment_svc = current_app.extensions.get('paymentsvc')
-            if not payment_svc:
-                logger.error("PaymentSvc not initialized")
-                return jsonify({'error': 'Payment service not available'}), 500
-            
-            # Get user
-            user = _resolve_user(payment_svc.user_model, user_id)
-            if not user:
-                return jsonify({'error': 'User not found'}), 404
+            payment_svc, failure = _service()
+            if failure:
+                return failure
+            user, failure = _current_user(payment_svc)
+            if failure:
+                return failure
             
             # Check if user has subscription
             if not _has_access(user):
-                return jsonify({
-                    'error': 'Subscription required',
-                    'message': 'This feature requires an active subscription',
-                    'required_plans': list(allowed_plans)
-                }), 403
+                return jsonify(error_body(
+                    'subscription_required', 'This feature requires an active subscription',
+                    error='Subscription required', required_plans=list(allowed_plans))), 403
             
             # Check if user's plan is in allowed plans
             if user.plan_name not in allowed_plans:
-                return jsonify({
-                    'error': 'Insufficient plan',
-                    'message': f'This feature requires one of: {", ".join(allowed_plans)}',
-                    'current_plan': user.plan_name,
-                    'required_plans': list(allowed_plans)
-                }), 403
+                return jsonify(error_body(
+                    'insufficient_plan', f'This feature requires one of: {", ".join(allowed_plans)}',
+                    error='Insufficient plan', current_plan=user.plan_name,
+                    required_plans=list(allowed_plans))), 403
             
             # User has valid plan, proceed
             return fn(*args, **kwargs)
@@ -117,29 +133,18 @@ def requires_active_subscription(fn):
     """
     @wraps(fn)
     def wrapper(*args, **kwargs):
-        # Verify JWT first
-        verify_jwt_in_request()
-        
-        # Get current user ID from JWT
-        user_id = get_jwt_identity()
-        
-        # Get payment service from app extensions
-        payment_svc = current_app.extensions.get('paymentsvc')
-        if not payment_svc:
-            logger.error("PaymentSvc not initialized")
-            return jsonify({'error': 'Payment service not available'}), 500
-        
-        # Get user
-        user = _resolve_user(payment_svc.user_model, user_id)
-        if not user:
-            return jsonify({'error': 'User not found'}), 404
+        payment_svc, failure = _service()
+        if failure:
+            return failure
+        user, failure = _current_user(payment_svc)
+        if failure:
+            return failure
         
         # Check if user has active subscription
         if not _has_access(user):
-            return jsonify({
-                'error': 'Subscription required',
-                'message': 'This feature requires an active subscription'
-            }), 403
+            return jsonify(error_body(
+                'subscription_required', 'This feature requires an active subscription',
+                error='Subscription required')), 403
         
         # User has active subscription, proceed
         return fn(*args, **kwargs)
@@ -164,38 +169,25 @@ def requires_feature(feature_name: str):
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            # Verify JWT first
-            verify_jwt_in_request()
-            
-            # Get current user ID from JWT
-            user_id = get_jwt_identity()
-            
-            # Get payment service from app extensions
-            payment_svc = current_app.extensions.get('paymentsvc')
-            if not payment_svc:
-                logger.error("PaymentSvc not initialized")
-                return jsonify({'error': 'Payment service not available'}), 500
-            
-            # Get user
-            user = _resolve_user(payment_svc.user_model, user_id)
-            if not user:
-                return jsonify({'error': 'User not found'}), 404
+            payment_svc, failure = _service()
+            if failure:
+                return failure
+            user, failure = _current_user(payment_svc)
+            if failure:
+                return failure
             
             # Check if user has subscription
             if not _has_access(user):
-                return jsonify({
-                    'error': 'Subscription required',
-                    'message': f'Feature "{feature_name}" requires an active subscription'
-                }), 403
+                return jsonify(error_body(
+                    'subscription_required', f'Feature "{feature_name}" requires an active subscription',
+                    error='Subscription required')), 403
             
             # Check if plan has the feature
             plan_manager = payment_svc.plan_manager
             if not plan_manager.has_feature(user.plan_name, feature_name):
-                return jsonify({
-                    'error': 'Feature not available',
-                    'message': f'Your plan does not include "{feature_name}"',
-                    'current_plan': user.plan_name
-                }), 403
+                return jsonify(error_body(
+                    'feature_not_available', f'Your plan does not include "{feature_name}"',
+                    error='Feature not available', current_plan=user.plan_name)), 403
             
             # User has feature, proceed
             return fn(*args, **kwargs)
@@ -206,42 +198,51 @@ def requires_feature(feature_name: str):
 
 def track_usage(action: str, quantity: int = 1):
     """
-    Decorator to track usage for metered billing.
-    
+    Decorator that records usage after a successful request.
+
     Usage:
         @app.route('/api/convert-pdf')
         @jwt_required()
         @track_usage('pdf_conversion', quantity=1)
         def convert_pdf():
             return {'message': 'PDF converted'}
-    
+
+    With a usage_record_model configured (the default model is created
+    automatically) and PAYMENTSVC_ENABLE_USAGE_TRACKING on, a UsageRecord
+    row is written through ``PaymentSvc.record_usage`` when the view returns
+    a non-error response. Before 0.3.0 this only logged. Tracking failures
+    never fail the request.
+
     Args:
-        action: Action name to track
-        quantity: Quantity to track (default: 1)
+        action: Metric name to record
+        quantity: Quantity to record (default: 1)
     """
     def decorator(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            # Execute the function first
             result = fn(*args, **kwargs)
-            
+
             try:
-                # Verify JWT
-                verify_jwt_in_request()
-                user_id = get_jwt_identity()
-                
-                # Get payment service
                 payment_svc = current_app.extensions.get('paymentsvc')
-                if payment_svc and payment_svc.config.get('PAYMENTSVC_ENABLE_USAGE_TRACKING'):
-                    # Track usage in background
-                    # You can implement actual usage tracking here
-                    logger.info(f"Tracked usage: user={user_id}, action={action}, quantity={quantity}")
+                if payment_svc and payment_svc.config.get('PAYMENTSVC_ENABLE_USAGE_TRACKING') \
+                        and _status_of(result) < 400:
+                    user, failure = _current_user(payment_svc)
+                    if user is not None:
+                        payment_svc.record_usage(user, action, quantity)
             except Exception as e:
-                # Don't fail the request if usage tracking fails
                 logger.error(f"Usage tracking failed: {e}")
-            
+                try:
+                    current_app.extensions['paymentsvc'].db.session.rollback()
+                except Exception:
+                    pass
+
             return result
-        
+
         return wrapper
     return decorator
 
+
+def _status_of(result) -> int:
+    if isinstance(result, tuple) and len(result) > 1 and isinstance(result[1], int):
+        return result[1]
+    return getattr(result, 'status_code', 200) or 200

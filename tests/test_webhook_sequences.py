@@ -124,7 +124,7 @@ def test_one_time_invoice_resolves_payment_intent_via_invoice_payments_api(env):
 
     class FakeInvoicePayment:
         @staticmethod
-        def list(invoice, limit):
+        def list(invoice, limit, **_opts):
             assert invoice == 'in_ip'
             return {'data': [{'status': 'paid', 'payment': {'type': 'payment_intent', 'payment_intent': 'pi_ip'}}]}
 
@@ -213,7 +213,7 @@ def test_flexible_renewal_without_order_reference_dedupes_via_invoice_payments(e
 
     class FakeInvoicePayment:
         @staticmethod
-        def list(invoice, limit):
+        def list(invoice, limit, **_opts):
             return {'data': [{'status': 'paid', 'payment': {'payment_intent': 'pi_noref'}}]}
 
     inv = flexible_subscription_invoice('in_noref', 'cus_noref', 'sub_noref')
@@ -407,7 +407,10 @@ def test_refetch_option_applies_live_subscription_state():
         live = classic_subscription('sub_refetch', 'cus_refetch', status='active', price=BIZ_MONTHLY)
         with patch('stripe.Subscription.retrieve', return_value=live) as retrieve:
             assert wm.process_event(event('customer.subscription.updated', stale))
-        retrieve.assert_called_once_with('sub_refetch')
+        assert retrieve.call_count == 1
+        assert retrieve.call_args.args == ('sub_refetch',)
+        # The package sends its own key and API version per request.
+        assert retrieve.call_args.kwargs == {'api_key': 'sk_test_dummy', 'stripe_version': '2023-10-16'}
         db.session.expire_all()
         assert User.query.get(user.id).plan_status == 'active'
 
@@ -506,7 +509,9 @@ def test_failing_callback_is_isolated_and_session_is_rolled_back(env):
 
     wm.register_post_commit_callback('customer.subscription.created', bad_callback)
     wm.register_post_commit_callback('customer.subscription.created', lambda d, m, u: seen.append(u.id))
-    assert wm.process_event(event('customer.subscription.created', classic_subscription('sub_cb', 'cus_cb')))
+    # 0.3.0: a failed callback fails the event (500, Stripe redelivers), but
+    # the other callbacks still ran and the handler's changes are committed.
+    assert wm.process_event(event('customer.subscription.created', classic_subscription('sub_cb', 'cus_cb'))) is False
     assert seen == [user.id]
     db.session.expire_all()
     assert User.query.get(user.id).plan_name == 'pro'

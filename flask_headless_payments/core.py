@@ -13,6 +13,18 @@ import stripe
 logger = logging.getLogger(__name__)
 
 
+def _stripe_api_version_is_library_default() -> bool:
+    """True when nobody has changed stripe.api_version from stripe-python's own pin."""
+    current = getattr(stripe, 'api_version', None)
+    if not current:
+        return True
+    try:
+        from stripe._api_version import _ApiVersion
+        return current == _ApiVersion.CURRENT
+    except Exception:  # pragma: no cover - very old stripe-python
+        return False
+
+
 class PaymentSvc:
     """
     Main Flask-PaymentSvc extension.
@@ -41,6 +53,7 @@ class PaymentSvc:
         webhook_secret: Optional[str] = None,
         trial_days_resolver=None,
         checkout_guard=None,
+        current_user_loader=None,
         **kwargs
     ):
         """
@@ -66,6 +79,10 @@ class PaymentSvc:
             checkout_guard: optional fn(user, plan_name, billing_interval)
                 returning None to continue or (body, status) to reject a
                 /checkout or /upgrade request (for example blocked accounts).
+            current_user_loader: optional fn() -> user or None. When set, the
+                payment routes and decorators use it to find the signed-in
+                user instead of flask-jwt-extended (whose identity may be an
+                id or an email). Return None to answer 401.
             **kwargs: Additional configuration options
         """
         self.app = None
@@ -88,6 +105,8 @@ class PaymentSvc:
         self.webhook_secret = webhook_secret
         self.trial_days_resolver = trial_days_resolver
         self.checkout_guard = checkout_guard
+        self.current_user_loader = current_user_loader
+        self.cors_origins = []
         
         # Managers
         self.subscription_manager = None
@@ -132,6 +151,8 @@ class PaymentSvc:
             self.trial_days_resolver = kwargs['trial_days_resolver']
         if kwargs.get('checkout_guard') is not None:
             self.checkout_guard = kwargs['checkout_guard']
+        if kwargs.get('current_user_loader') is not None:
+            self.current_user_loader = kwargs['current_user_loader']
         self.url_prefix = self.url_prefix or app.config.get('PAYMENTSVC_URL_PREFIX', '/api/payments')
 
         # Initialize database
@@ -146,17 +167,13 @@ class PaymentSvc:
         # Initialize CORS
         self._init_cors(app)
         
-        # Register routes
+        # Register routes (and, by default, blueprint-scoped error handlers)
         self._init_routes(app)
 
-        # Register Stripe-aware error handlers (card declined -> 402,
-        # rate limit -> 429, auth/config error -> 500 critical-logged,
-        # etc.), defined in errors.py but never wired in before this;
-        # any stripe.error escaping a route's own try/except fell through
-        # to Flask's default HTML error page instead of a clean JSON
-        # response. Confirmed no pre-existing app-wide error handlers to
-        # conflict with before enabling this.
+        # App-wide error handlers only with PAYMENTSVC_ERROR_HANDLER_SCOPE='app'.
         self._init_error_handlers(app)
+
+        self._warn_on_default_urls(app)
 
         # Store in app.extensions
         if not hasattr(app, 'extensions'):
@@ -361,14 +378,40 @@ class PaymentSvc:
             )
     
     def _init_stripe(self, app):
-        """Initialize Stripe."""
+        """Initialize Stripe.
+
+        Every call this package makes passes ``api_key`` and
+        ``stripe_version`` per request (stripe_compat.request_options), so
+        it does not depend on the process-global settings. The globals are
+        still filled in when the host app left them unset
+        (PAYMENTSVC_SET_GLOBAL_STRIPE_CONFIG, default True), because host code
+        written against 0.2.x may rely on this package having set them. A key
+        or version the host already set is never overwritten.
+        """
+        from flask_headless_payments.stripe_compat import configured_api_version
         stripe_key = app.config.get('STRIPE_API_KEY')
-        if stripe_key:
-            stripe.api_key = stripe_key
-            stripe.api_version = app.config.get('STRIPE_API_VERSION', '2023-10-16')
-            logger.info("Stripe initialized")
-        else:
+        if not stripe_key:
             logger.warning("Stripe API key not configured")
+            return
+        if not app.config.get('PAYMENTSVC_SET_GLOBAL_STRIPE_CONFIG', True):
+            logger.info("Stripe initialized (per-request key and version only)")
+            return
+        if not stripe.api_key:
+            stripe.api_key = stripe_key
+        elif stripe.api_key != stripe_key:
+            logger.warning(
+                "stripe.api_key is already set to a different key by the host app; leaving it. "
+                "This PaymentSvc instance sends its own STRIPE_API_KEY on every call."
+            )
+        version = configured_api_version(app.config)
+        if version and _stripe_api_version_is_library_default():
+            stripe.api_version = version
+        elif version and stripe.api_version != version:
+            logger.info(
+                f"stripe.api_version was set by the host app ({stripe.api_version}); leaving it. "
+                f"This package sends {version} on its own calls."
+            )
+        logger.info("Stripe initialized")
     
     def _init_managers(self, app):
         """Initialize manager instances."""
@@ -381,7 +424,8 @@ class PaymentSvc:
             db=self.db,
             user_model=self.user_model,
             customer_model=self.customer_model,
-            payment_model=self.payment_model
+            payment_model=self.payment_model,
+            config=app.config,
         )
         
         # Checkout Manager
@@ -393,6 +437,7 @@ class PaymentSvc:
             self.plans = {'free': {'name': 'Free', 'price_id': None}}
         
         self.plan_manager = PlanManager(plans=self.plans)
+        self.subscription_manager.plan_manager = self.plan_manager
         
         # Webhook Manager
         self.webhook_manager = WebhookManager(
@@ -422,6 +467,7 @@ class PaymentSvc:
         cors_origins = cors_origins or ['*']
         if isinstance(cors_origins, str):
             cors_origins = [o.strip() for o in cors_origins.split(',') if o.strip()]
+        self.cors_origins = list(cors_origins)
 
         # A wildcard origin combined with credentials makes flask-cors echo
         # back ANY Origin with Allow-Credentials, letting any website read
@@ -452,7 +498,41 @@ class PaymentSvc:
             expose_headers=['X-Request-ID'],
             methods=['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
         )
+        self._install_cors_guard(app, cors_origins)
         logger.info("CORS initialized for payments")
+
+    def _install_cors_guard(self, app, cors_origins):
+        """Strip CORS grants on payment routes for origins we did not allow.
+
+        Another CORS registration on the same app (for example an auth
+        package that reflects any Origin with credentials) can add
+        Access-Control-Allow-Origin to our responses after flask-cors has
+        run. This hook runs after every other app-level after_request
+        handler (it is inserted first; Flask runs them in reverse) and, for
+        paths under our URL prefix only, removes Allow-Origin and
+        Allow-Credentials when the request Origin is not in our allowlist.
+        With a '*' allowlist only Allow-Credentials is removed.
+        """
+        from flask import request
+
+        prefix = self.url_prefix.rstrip('/')
+        allowed = {o.rstrip('/').lower() for o in cors_origins if o != '*'}
+        wildcard = '*' in cors_origins
+
+        def _payments_cors_guard(response):
+            path = request.path or ''
+            if not (path == prefix or path.startswith(prefix + '/')):
+                return response
+            if wildcard:
+                response.headers.pop('Access-Control-Allow-Credentials', None)
+                return response
+            origin = (request.headers.get('Origin') or '').rstrip('/').lower()
+            if origin and origin not in allowed:
+                response.headers.pop('Access-Control-Allow-Origin', None)
+                response.headers.pop('Access-Control-Allow-Credentials', None)
+            return response
+
+        app.after_request_funcs.setdefault(None, []).insert(0, _payments_cors_guard)
     
     def _init_routes(self, app):
         """Register payment routes."""
@@ -476,26 +556,117 @@ class PaymentSvc:
             webhook_secret=self.webhook_secret,  # Pass instance-level webhook secret
             trial_days_resolver=self.trial_days_resolver,
             checkout_guard=self.checkout_guard,
+            current_user_loader=self.current_user_loader,
         )
-        
+
+        if app.config.get('PAYMENTSVC_REGISTER_ERROR_HANDLERS', True) and \
+                (app.config.get('PAYMENTSVC_ERROR_HANDLER_SCOPE') or 'blueprint') != 'app':
+            from flask_headless_payments.errors import register_error_handlers
+            register_error_handlers(payment_bp, db_model=self.user_model)
+
+        self.blueprint = payment_bp
         app.register_blueprint(payment_bp, url_prefix=url_prefix)
         
         logger.info(f"Payment routes registered at {url_prefix} with blueprint '{self.blueprint_name}'")
     
     def _init_error_handlers(self, app):
-        """Register Stripe-aware error handlers (see errors.py).
+        """App-wide error handlers, only with PAYMENTSVC_ERROR_HANDLER_SCOPE='app'.
 
-        Passes user_model so the handlers can roll back the session on a
-        DB exception. Without it, a dropped connection reaching one of
-        these handlers poisons the session for every subsequent request
-        until the process restarts (confirmed live, 2026-09-17)."""
+        Since 0.3.0 the handlers are registered on the payments blueprint by
+        default (see _init_routes), so the host app's own 404/405/500
+        handling is untouched. user_model is passed so the handlers roll the
+        session back on a DB exception.
+        """
         from flask_headless_payments.errors import register_error_handlers
         if not app.config.get('PAYMENTSVC_REGISTER_ERROR_HANDLERS', True):
-            # These handlers are app-wide (including a catch-all Exception
-            # handler), so an app with its own error handling can opt out.
             logger.info("PAYMENTSVC_REGISTER_ERROR_HANDLERS=False: not registering payment error handlers")
             return
-        register_error_handlers(app, db_model=self.user_model)
+        if (app.config.get('PAYMENTSVC_ERROR_HANDLER_SCOPE') or 'blueprint') == 'app':
+            register_error_handlers(app, db_model=self.user_model)
+
+    def _warn_on_default_urls(self, app):
+        """The redirect URLs default to http://localhost:3000; outside debug
+        and testing that sends real customers to a dead page after paying."""
+        if app.debug or app.testing:
+            return
+        for key in ('PAYMENTSVC_SUCCESS_URL', 'PAYMENTSVC_CANCEL_URL', 'PAYMENTSVC_RETURN_URL'):
+            value = app.config.get(key) or ''
+            if '://localhost' in value or '://127.0.0.1' in value:
+                logger.error(
+                    f"{key} is {value!r}. Stripe will send customers there after Checkout or the "
+                    f"portal. Set it to your frontend URL."
+                )
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def process_event(self, event, run_callbacks: bool = True) -> bool:
+        """Process a (verified) Stripe event: handlers, commit, callbacks.
+
+        The public entry point for reconcile and replay jobs. Idempotent per
+        event id; an event without an id is processed without an
+        idempotency row. Returns False when the event should be retried.
+        ``run_callbacks=False`` applies the handlers only.
+        """
+        return self.webhook_manager.process_event(event, run_callbacks=run_callbacks)
+
+    def _usage_model_columns(self):
+        model = self.usage_record_model
+        if model is None or not hasattr(model, '__table__'):
+            return None
+        return {c.name: c for c in model.__table__.columns}
+
+    def record_usage(self, user, metric: str, quantity: int = 1, metadata: Optional[Dict[str, Any]] = None,
+                     commit: bool = True):
+        """Write a UsageRecord row (no Stripe metered billing).
+
+        Uses whichever of the usual columns the usage model has: ``action``
+        (or ``metric``) for the metric name, ``quantity``, ``user_id``,
+        ``timestamp`` and ``usage_metadata`` / ``usage_metadata_json``.
+        Returns the row, or None when no usage model is configured.
+        """
+        columns = self._usage_model_columns()
+        if columns is None:
+            logger.info(f"Usage (not stored, no usage_record_model): user={getattr(user, 'id', user)} "
+                        f"{metric}={quantity}")
+            return None
+        user_id = getattr(user, 'id', user)
+        values = {'user_id': user_id, 'quantity': int(quantity)}
+        values['metric' if 'metric' in columns and 'action' not in columns else 'action'] = metric
+        if 'subscription_item_id' in columns:
+            col = columns['subscription_item_id']
+            values['subscription_item_id'] = getattr(user, 'stripe_subscription_id', None) or (
+                '' if not col.nullable else None)
+        for name in ('usage_metadata', 'usage_metadata_json'):
+            if name in columns and metadata is not None:
+                values[name] = metadata
+                break
+        row = self.usage_record_model(**values)
+        self.db.session.add(row)
+        if commit:
+            try:
+                self.db.session.commit()
+            except Exception:
+                self.db.session.rollback()
+                raise
+        return row
+
+    def get_usage(self, user, metric: str, since=None) -> int:
+        """Total quantity recorded for ``metric`` (optionally since a datetime)."""
+        columns = self._usage_model_columns()
+        if columns is None:
+            return 0
+        from sqlalchemy import func
+        model = self.usage_record_model
+        metric_col = getattr(model, 'action' if 'action' in columns else 'metric')
+        query = self.db.session.query(func.coalesce(func.sum(model.quantity), 0)).filter(
+            model.user_id == getattr(user, 'id', user), metric_col == metric)
+        if since is not None:
+            time_col = getattr(model, 'timestamp', None) or getattr(model, 'created_at', None)
+            if time_col is not None:
+                query = query.filter(time_col >= since)
+        return int(query.scalar() or 0)
 
     def register_webhook_handler(self, event_type: str, handler):
         """

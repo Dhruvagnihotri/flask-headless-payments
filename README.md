@@ -86,7 +86,8 @@ All endpoints are automatically registered:
 |----------|--------|------|-------------|
 | `/api/payments/plans` | GET | No | Get all available plans |
 | `/api/payments/subscription` | GET | Yes | Get current user's subscription |
-| `/api/payments/checkout` | POST | Yes | Create checkout session |
+| `/api/payments/checkout` | POST | Yes | Create checkout session (subscription or one-time, hosted or embedded) |
+| `/api/payments/checkout/status` | GET | Yes | Poll a checkout after the Stripe redirect |
 | `/api/payments/portal` | POST | Yes | Create customer portal session |
 | `/api/payments/cancel` | POST | Yes | Cancel subscription |
 | `/api/payments/upgrade` | POST | Yes | Upgrade/downgrade plan |
@@ -131,7 +132,7 @@ def advanced_feature():
     return {'message': 'Advanced feature'}
 ```
 
-### 4. Track Usage (Metered Billing)
+### 4. Track Usage
 
 ```python
 from flask_headless_payments import track_usage
@@ -141,7 +142,28 @@ from flask_headless_payments import track_usage
 @track_usage('pdf_conversion', quantity=1)
 def convert_pdf():
     return {'message': 'PDF converted'}
+
+# Or directly:
+payments.record_usage(user, 'pdf_conversion', quantity=1, metadata={'pages': 12})
+payments.get_usage(user, 'pdf_conversion', since=start_of_month)  # -> int
 ```
+
+`track_usage` writes a UsageRecord row (the default `paymentsvc_usage_records`
+table or your `usage_record_model`) when the view returns a non-error
+response and `PAYMENTSVC_ENABLE_USAGE_TRACKING` is on. Nothing is sent to
+Stripe; this is local metering you can enforce limits on.
+
+### 5. Without flask-jwt-extended
+
+```python
+def load_user():
+    return User.query.get(session.get('user_id'))  # None answers 401
+
+payments = PaymentSvc(app, user_model=User, plans=PLANS, current_user_loader=load_user)
+```
+
+The payment routes and decorators then use your loader instead of the JWT
+identity (which may be an id or an email by default).
 
 ## 🔧 Configuration
 
@@ -159,45 +181,99 @@ app.config['STRIPE_WEBHOOK_SECRET'] = 'whsec_...'
 # URL prefix for payment routes (default: '/api/payments')
 app.config['PAYMENTSVC_URL_PREFIX'] = '/api/payments'
 
-# Frontend URLs for redirects
-app.config['PAYMENTSVC_SUCCESS_URL'] = 'http://localhost:3000/success'
-app.config['PAYMENTSVC_CANCEL_URL'] = 'http://localhost:3000/cancel'
-app.config['PAYMENTSVC_RETURN_URL'] = 'http://localhost:3000/account'
+# Frontend URLs for redirects. The localhost defaults are logged at ERROR on
+# startup outside debug/testing.
+app.config['PAYMENTSVC_SUCCESS_URL'] = 'https://app.example.com/billing/success'
+app.config['PAYMENTSVC_CANCEL_URL'] = 'https://app.example.com/pricing'
+app.config['PAYMENTSVC_RETURN_URL'] = 'https://app.example.com/account'
 
 # Default trial period (days). A plan can override it with
 # plans['pro']['trial_days'] or plans['pro']['metadata']['trial_days'];
 # 0 means no trial. The client can never choose the trial length.
 app.config['PAYMENTSVC_DEFAULT_TRIAL_DAYS'] = 14
+# One trial per user: no trial when trial_start/trial_end is set or the
+# subscription ledger shows an earlier subscription. A trial_days_resolver
+# replaces this rule.
+app.config['PAYMENTSVC_ONE_TRIAL_PER_USER'] = True
 
-# Default currency
 app.config['PAYMENTSVC_DEFAULT_CURRENCY'] = 'usd'
+app.config['PAYMENTSVC_FREE_PLAN_ID'] = 'free'          # effective_plan without access
+app.config['PAYMENTSVC_ENABLE_USAGE_TRACKING'] = True   # @track_usage writes rows
 
-# Feature flags
-app.config['PAYMENTSVC_ENABLE_USAGE_TRACKING'] = True
+# Stripe API version sent on this package's own calls (per request, so the
+# host app's calls are unaffected). PAYMENTSVC_STRIPE_API_VERSION wins.
+app.config['STRIPE_API_VERSION'] = '2023-10-16'
+app.config['PAYMENTSVC_STRIPE_API_VERSION'] = None
+# Fill stripe.api_key / stripe.api_version globally when the host left them
+# unset (0.2.x behavior). A value the host already set is never overwritten.
+app.config['PAYMENTSVC_SET_GLOBAL_STRIPE_CONFIG'] = True
+
+# Shared Stripe account: stamp metadata.app on customers and checkout
+# sessions, and ignore webhook objects stamped for another app.
+app.config['PAYMENTSVC_APP_ID'] = None
 
 # CORS for the payment routes only (falls back to AUTHSVC_CORS_ORIGINS when
-# this is left at '*'). '*' is never combined with credentials.
-app.config['PAYMENTSVC_CORS_ORIGINS'] = ['http://localhost:3000']
+# this is left at '*'). '*' is never combined with credentials, and a grant
+# added by any other CORS registration for an origin not on this list is
+# removed from payment responses.
+app.config['PAYMENTSVC_CORS_ORIGINS'] = ['https://app.example.com']
 
 # Origins allowed for client-supplied success_url / cancel_url / return_url.
 # Empty (default) derives them from the URLs above, explicit CORS origins and
-# flask-headless-auth's redirect allowlists. Anything else falls back to the
-# configured default URL.
+# flask-headless-auth's redirect allowlists. A rejected URL is logged with its
+# origin and the default is used, or answered with 400 invalid_redirect when
+# PAYMENTSVC_REJECT_INVALID_REDIRECTS is True.
 app.config['PAYMENTSVC_ALLOWED_REDIRECT_ORIGINS'] = []
+app.config['PAYMENTSVC_REJECT_INVALID_REDIRECTS'] = False
 
-# Reject /checkout with 409 when the user already has a live subscription.
-app.config['PAYMENTSVC_BLOCK_DUPLICATE_SUBSCRIPTIONS'] = True
+# Checkout
+app.config['PAYMENTSVC_ALLOW_PROMOTION_CODES'] = False      # default for the promo box
+app.config['PAYMENTSVC_BLOCK_DUPLICATE_SUBSCRIPTIONS'] = True  # 409 on a second checkout
+app.config['PAYMENTSVC_EXPIRE_OPEN_CHECKOUTS'] = True        # expire the user's other open sessions
+app.config['PAYMENTSVC_ALLOW_CLIENT_TRIAL_DAYS'] = False     # opt in; can only shorten
+app.config['PAYMENTSVC_EMBEDDED_UI_MODE'] = None             # auto: 'embedded' / 'embedded_page'
 
-# Re-read each subscription from Stripe on customer.subscription.* webhooks
-# (one API call per event) so out-of-order delivery can never roll state back.
-app.config['PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS'] = False
+# /upgrade
+app.config['PAYMENTSVC_UPGRADE_PRORATION_BEHAVIOR'] = 'always_invoice'
+app.config['PAYMENTSVC_UPGRADE_PAYMENT_BEHAVIOR'] = 'pending_if_incomplete'
 
-# Opt-in only: accept client trial_days, and only to SHORTEN the server trial.
-app.config['PAYMENTSVC_ALLOW_CLIENT_TRIAL_DAYS'] = False
+# Webhooks
+app.config['PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS'] = True  # one API call per subscription event
+app.config['PAYMENTSVC_RETRY_FAILED_CALLBACKS'] = True         # failed callback -> 500 -> redelivery
+app.config['PAYMENTSVC_AUTO_CANCEL_DUPLICATE_SUBSCRIPTIONS'] = False
+app.config['PAYMENTSVC_VERIFY_ONE_TIME_LINE_ITEMS'] = True
+app.config['PAYMENTSVC_REVOKE_ACCESS_ON_REFUND'] = False     # one-time grants only
+app.config['PAYMENTSVC_REVOKE_ACCESS_ON_DISPUTE'] = False
+app.config['PAYMENTSVC_INVOICE_PAYMENT_API_VERSION'] = '2025-03-31.basil'
 
-# Set False if your app registers its own app-wide error handlers.
+# Access
+app.config['PAYMENTSVC_PAST_DUE_GRACE_DAYS'] = 0       # past_due keeps access N days after period end
+app.config['PAYMENTSVC_ENFORCE_ACCESS_EXPIRY'] = True  # non-recurring access ends at current_period_end
+
+# /plans
+app.config['PAYMENTSVC_PUBLIC_PLAN_FIELDS'] = []       # extra plan keys to expose
+app.config['PAYMENTSVC_PLANS_EXPOSE_PRICE_IDS'] = False
+
+# JSON error handlers: 'blueprint' (payments routes only) or 'app' (0.2.x).
 app.config['PAYMENTSVC_REGISTER_ERROR_HANDLERS'] = True
+app.config['PAYMENTSVC_ERROR_HANDLER_SCOPE'] = 'blueprint'
 ```
+
+### Error responses
+
+Every JSON error has the same shape:
+
+```json
+{"error": "Invalid plan", "code": "invalid_plan", "message": "Invalid plan", "retryable": false}
+```
+
+`code` is stable for clients to branch on: `invalid_request`, `invalid_plan`,
+`invalid_interval`, `no_price`, `already_subscribed` (409), `no_subscription`,
+`no_customer`, `invalid_redirect`, `invalid_promo_code`, `payment_failed` and
+`requires_action` (402), `user_not_found` (404), `unauthorized` (401),
+`forbidden` (403), `service_unavailable` (503, retryable),
+`configuration_error` (500), `payment_provider_error`, `internal_error`.
+`error` keeps the text 0.2.x returned where there was one.
 
 ### Checkout policy hooks
 
@@ -218,8 +294,34 @@ payments = PaymentSvc(app, plans=PLANS,
                       checkout_guard=checkout_guard)
 ```
 
-`POST /checkout` accepts `{"plan": "pro", "billing_interval": "month" | "year"}`.
-Yearly checkout uses the plan's `price_id_yearly` (or `stripe_price_id_yearly`).
+`POST /checkout` accepts:
+
+```json
+{"plan": "pro", "billing_interval": "month",
+ "ui_mode": "hosted",
+ "success_url": "...", "cancel_url": "...", "return_url": "...",
+ "promo_code": "SPRING", "allow_promotion_codes": true,
+ "metadata": {"utm_source": "mail"}}
+```
+
+* Yearly checkout uses the plan's `price_id_yearly` (or `stripe_price_id_yearly`).
+* Hosted mode answers `{"session_id", "url"}`. `"ui_mode": "embedded"`
+  answers `{"session_id", "client_secret"}` for Stripe's embedded Checkout
+  and sends the customer to `return_url` (default: the success URL).
+* `promo_code` is looked up as an active Stripe promotion code (400
+  `invalid_promo_code` if not found).
+* Client `metadata` is stored as `client_<key>` and can never set the
+  trusted `user_id`, `plan_name` or `app` keys.
+* A user with a live, unpaid or incomplete subscription gets 409
+  `already_subscribed`. The user's other open subscription Checkout Sessions
+  are expired first, so two tabs cannot both complete.
+
+`POST /upgrade` keeps the subscription's current interval unless
+`billing_interval` is given. If the proration payment fails or needs 3-D
+Secure it answers 402 with `code` `payment_failed` or `requires_action`,
+plus `client_secret` (when available) and `hosted_invoice_url`, and the plan
+is not changed. Send an `Idempotency-Key` header to make client retries of
+the same call safe.
 
 ## 💡 Frontend Integration
 
@@ -278,6 +380,10 @@ async function getSubscription() {
   //   has_active_access: true,           // plan grants access right now
   //   access_type: 'subscription',       // 'subscription' | 'trial' | 'non_recurring' | 'past_due' | 'none'
   //   days_until_renewal: 25,
+  //   billing_interval: 'month',         // 'month' | 'year' | null
+  //   effective_plan: 'pro',             // plan_name with access, else the free plan id
+  //   access_expires_at: null,           // ISO UTC end of non-recurring access
+  //   entitlements: ['...'],             // features of effective_plan
   //   ...
   // }
 }
@@ -294,6 +400,13 @@ are different questions:
 | `has_active_access()` | Plan status grants access now (`active` or `trialing`). The pre-0.3.0 meaning of `is_subscribed()`. Used by `has_plan()`, `has_any_plan()` and the `@requires_plan` / `@requires_active_subscription` / `@requires_feature` decorators, so passes keep working. |
 | `is_subscribed()` / `has_recurring_subscription()` | A live recurring Stripe subscription backs the access (`stripe_subscription_id` set and status `active`/`trialing`). |
 | `access_type()` | `'subscription'`, `'trial'`, `'non_recurring'`, `'past_due'` or `'none'`. |
+
+Non-recurring access (no `stripe_subscription_id`) ends at
+`current_period_end` when that is set. If your app grants access itself,
+set `current_period_end` to the end of the grant (or clear it), or turn the
+check off with `PAYMENTSVC_ENFORCE_ACCESS_EXPIRY = False`. A `past_due`
+subscriber keeps access for `PAYMENTSVC_PAST_DUE_GRACE_DAYS` after
+`current_period_end` (default 0).
 
 `GET /checkout/status` returns `access_type` and `is_recurring`, and its
 `has_subscription` means a live recurring subscription.
@@ -362,6 +475,57 @@ subscription, a subscription already recorded as canceled is not revived by a
 late `updated` event, and a customer is only linked from `metadata.user_id`
 when the subscription uses one of your configured prices.
 
+### Callbacks must be idempotent
+
+```python
+def on_paid(event_data, user_model, user):
+    ...  # may run more than once for the same event
+
+payments.webhook_manager.register_post_commit_callback('checkout.session.completed', on_paid)
+```
+
+If a post-commit callback raises, the event row is marked, the webhook
+answers 500 and Stripe redelivers it. On redelivery the package does not
+re-run its own handlers (their changes are already committed); it runs the
+callbacks that failed again, with the same user (and `_prev_plan_status` /
+`_prev_cancel_at_period_end`). Write callbacks so a second run is harmless.
+`PAYMENTSVC_RETRY_FAILED_CALLBACKS = False` restores the 0.2.x
+log-and-drop behavior.
+
+For reconcile or replay jobs use `payments.process_event(event,
+run_callbacks=True)`. It is idempotent per event id; an event without an id
+is applied without an idempotency row.
+
+### Events handled by default
+
+| Event | What the package does |
+|---|---|
+| `checkout.session.completed` | subscription: apply it; one-time plan (`mode: 'payment'`): record the Payment and grant access when paid |
+| `checkout.session.async_payment_succeeded` | same as a paid completion |
+| `checkout.session.async_payment_failed`, `checkout.session.expired` | nothing; user resolved for callbacks |
+| `customer.subscription.created` / `updated` / `paused` / `resumed` / `deleted` | apply the (refetched) subscription |
+| `customer.subscription.trial_will_end` | nothing; user resolved for callbacks |
+| `invoice.payment_succeeded` / `invoice.payment_failed` | Payment row, period sync |
+| `invoice.payment_action_required` | nothing; user resolved for callbacks |
+| `payment_intent.succeeded` | Payment row |
+| `charge.refunded` | Payment `refunded` / `partially_refunded` |
+| `charge.dispute.created` | Payment `disputed` |
+| `radar.early_fraud_warning.created` | nothing; user resolved for callbacks |
+
+Callbacks for all of these receive the resolved user. `checkout.session.*`
+payloads also carry `paid` (bool). Refunds and disputes never revoke access
+by default; `PAYMENTSVC_REVOKE_ACCESS_ON_REFUND` / `_ON_DISPUTE` take back a
+one-time grant the package made.
+
+### Duplicate subscriptions
+
+If a second live subscription arrives for a user whose current one is still
+live, the existing link is kept, an ERROR is logged and callbacks registered
+for `'paymentsvc.duplicate_subscription'` get `(new_subscription,
+user_model, user)` so you can cancel or refund it. Set
+`PAYMENTSVC_AUTO_CANCEL_DUPLICATE_SUBSCRIPTIONS = True` to cancel it at
+Stripe automatically (no refund is issued).
+
 ### Setting Up Webhooks
 
 1. **In Stripe Dashboard:**
@@ -394,6 +558,9 @@ def custom_invoice_handler(event_data, db, user_model):
 # Register custom handler
 payments.register_webhook_handler('invoice.paid', custom_invoice_handler)
 ```
+
+A custom handler replaces the default one. Return the affected user
+instance to have it passed to post-commit callbacks.
 
 ## 🎨 Plan Configuration
 
@@ -432,6 +599,37 @@ plans = {
 
 payments = PaymentSvc(app, plans=plans)
 ```
+
+### One-time products
+
+```python
+plans['day_pass'] = {
+    'name': 'Day Pass',
+    'mode': 'payment',          # one-time Checkout, no trial, no 409
+    'price_id': 'price_one_time',
+    'access_days': 1,           # grant this much non-recurring access when paid
+    'grants_plan': 'pro',       # plan_name to grant (default: this plan's id)
+    'amount': 299, 'currency': 'usd',  # display only
+}
+```
+
+When the session is paid (`checkout.session.completed` with
+`payment_status` paid / no_payment_required, or
+`checkout.session.async_payment_succeeded`) the package records the Payment
+and sets `plan_name=<grants_plan>`, `plan_status='active'` and
+`current_period_end = max(now, unexpired current_period_end) + access_days`,
+so passes stack. A user with a live recurring subscription is left alone.
+The session's line item price is checked against the plan config first.
+
+### `GET /plans`
+
+Returns a public view of each plan: `id`, `name`, `display_name`,
+`description`, `features`, `limits`, `price` / `amount`, `currency`,
+`interval`, `mode` (`subscription` / `payment` / `free`),
+`billing_intervals`, `trial_days`, `access_days`, `grants_plan`, `popular`,
+`highlight`, `metadata`. Stripe price ids and other internal keys are not
+returned (`PAYMENTSVC_PLANS_EXPOSE_PRICE_IDS`, `PAYMENTSVC_PUBLIC_PLAN_FIELDS`
+change that).
 
 ### Check Features in Code
 

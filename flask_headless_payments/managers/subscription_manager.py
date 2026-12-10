@@ -30,7 +30,13 @@ def _from_stripe_ts(ts):
     return datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None)
 
 from flask_headless_payments.utils.retry import retry_with_backoff, with_circuit_breaker
-from flask_headless_payments.stripe_compat import normalize_subscription
+from flask_headless_payments.stripe_compat import (
+    as_plain,
+    normalize_subscription,
+    object_id,
+    price_interval,
+    request_options,
+)
 from flask_headless_payments.utils.monitoring import track_operation
 from flask_headless_payments.extensibility import get_hook_manager, get_event_manager
 
@@ -90,7 +96,8 @@ class SubscriptionManager:
     - Customizable via inheritance
     """
     
-    def __init__(self, db, user_model, customer_model, payment_model, idempotency_manager=None):
+    def __init__(self, db, user_model, customer_model, payment_model, idempotency_manager=None,
+                 config=None, plan_manager=None):
         """
         Initialize subscription manager.
         
@@ -100,17 +107,35 @@ class SubscriptionManager:
             customer_model: Customer model class
             payment_model: Payment model class
             idempotency_manager: IdempotencyManager instance (optional)
+            config: app config (optional) for the Stripe key/version sent
+                per request and PAYMENTSVC_APP_ID
+            plan_manager: PlanManager (optional), used to map a price id to
+                a plan when the price has no ``plan_name`` metadata
         """
         self.db = db
         self.user_model = user_model
         self.customer_model = customer_model
         self.payment_model = payment_model
         self.idempotency_manager = idempotency_manager
+        self.config = config if config is not None else {}
+        self.plan_manager = plan_manager
         
         # Get extension managers
         self.hook_manager = get_hook_manager()
         self.event_manager = get_event_manager()
     
+    @property
+    def stripe_opts(self) -> Dict[str, str]:
+        """Per-request Stripe ``api_key`` / ``stripe_version``."""
+        return request_options(self.config)
+
+    def _customer_metadata(self, user_id) -> Dict[str, str]:
+        meta = {'user_id': str(user_id)}
+        app_id = self.config.get('PAYMENTSVC_APP_ID')
+        if app_id:
+            meta['app'] = str(app_id)
+        return meta
+
     @track_operation('get_or_create_customer')
     @retry_with_backoff(max_retries=3)
     @with_circuit_breaker
@@ -183,8 +208,9 @@ class SubscriptionManager:
             stripe_customer = stripe.Customer.create(
                 email=email,
                 name=name,
-                metadata={'user_id': user_id},
-                idempotency_key=idempotency_key
+                metadata=self._customer_metadata(user_id),
+                idempotency_key=idempotency_key,
+                **self.stripe_opts,
             )
             
             # Save to database with transaction
@@ -290,7 +316,8 @@ class SubscriptionManager:
         stripe_customer = stripe.Customer.create(
             email=email,
             name=name,
-            metadata={'user_id': user_id},
+            metadata=self._customer_metadata(user_id),
+            **self.stripe_opts,
         )
 
         user = self.user_model.query.get(user_id)
@@ -376,7 +403,7 @@ class SubscriptionManager:
             if idempotency_key:
                 subscription_params['idempotency_key'] = idempotency_key
             
-            subscription = stripe.Subscription.create(**subscription_params)
+            subscription = stripe.Subscription.create(**subscription_params, **self.stripe_opts)
             
             # HOOK: after_subscription_create
             self.hook_manager.trigger(
@@ -456,19 +483,10 @@ class SubscriptionManager:
             if subscription_data.get('trial_end'):
                 user.trial_end = _from_stripe_ts(subscription_data['trial_end'])
 
-            # Extract plan name from Stripe price metadata (if set).
-            # Only overwrite if the metadata actually contains a non-empty
-            # plan_name. Check every item, not just the first, so an add-on
-            # item listed first does not hide the base plan.
-            items = ((subscription_data.get('items') or {}).get('data')) or []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                price_meta = (item.get('price') or {}).get('metadata') or {}
-                meta_plan = price_meta.get('plan_name') if isinstance(price_meta, dict) else None
-                if meta_plan:
-                    user.plan_name = meta_plan
-                    break
+            resolved_plan, price, interval = self.resolve_plan(subscription_data)
+            if resolved_plan:
+                user.plan_name = resolved_plan
+            self._record_price(user, price, interval)
             
             # Only commit if requested (allows batching in webhook handler)
             if commit:
@@ -497,6 +515,77 @@ class SubscriptionManager:
             logger.error(f"Unexpected error updating subscription: {e}")
             raise
     
+    def resolve_plan(self, subscription_data: Dict[str, Any]):
+        """``(plan_name, price, interval)`` for a subscription payload.
+
+        The plan comes from the price's ``plan_name`` metadata (every item is
+        checked, so an add-on listed first does not hide the base plan) and,
+        when no price carries it, from the plan config via
+        ``PlanManager.plan_for_price_id``. Before 0.3.0 only the metadata was
+        read, so a plan change in the Customer Portal to a price without that
+        metadata never updated ``plan_name``.
+        """
+        items = ((subscription_data.get('items') or {}).get('data')) or []
+        first_price = None
+        config_plan = None
+        config_price = None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            price = item.get('price') or item.get('plan') or {}
+            if isinstance(price, str):
+                price = {'id': price}
+            if not isinstance(price, dict):
+                continue
+            if first_price is None:
+                first_price = price
+            price_meta = price.get('metadata') or {}
+            meta_plan = price_meta.get('plan_name') if isinstance(price_meta, dict) else None
+            if meta_plan:
+                return meta_plan, price, self._interval_for(price)
+            if config_plan is None and self.plan_manager is not None:
+                config_plan = self.plan_manager.plan_for_price_id(object_id(price))
+                if config_plan:
+                    config_price = price
+        price = config_price or first_price
+        return config_plan, price, self._interval_for(price)
+
+    def _interval_for(self, price) -> Optional[str]:
+        if not price:
+            return None
+        interval = price_interval(price)
+        if not interval and self.plan_manager is not None:
+            interval = self.plan_manager.interval_for_price_id(object_id(price))
+        return interval
+
+    @staticmethod
+    def _record_price(user, price, interval):
+        """Remember the price and interval under subscription_metadata['paymentsvc'].
+
+        Reuses the mixin's existing JSON column (no schema change). Other
+        keys in that column belong to the app and are kept as they are.
+        """
+        if not price or not hasattr(user, 'subscription_metadata'):
+            return
+        current = getattr(user, 'subscription_metadata', None)
+        if current is not None and not isinstance(current, dict):
+            return
+        from flask_headless_payments.mixins.subscription import PAYMENTSVC_METADATA_KEY
+        recorded = {'price_id': object_id(price), 'billing_interval': interval}
+        if (current or {}).get(PAYMENTSVC_METADATA_KEY) == recorded:
+            return
+        updated = dict(current or {})
+        updated[PAYMENTSVC_METADATA_KEY] = recorded
+        # A new dict object, so SQLAlchemy sees the JSON change.
+        user.subscription_metadata = updated
+
+    def retrieve_subscription(self, subscription_id: str, expand=None) -> Dict[str, Any]:
+        """The live subscription as a normalized plain dict."""
+        kwargs = dict(self.stripe_opts)
+        if expand:
+            kwargs['expand'] = list(expand)
+        return normalize_subscription(stripe.Subscription.retrieve(subscription_id, **kwargs))
+
     @track_operation('cancel_subscription')
     @retry_with_backoff(max_retries=3)
     @with_circuit_breaker
@@ -537,13 +626,15 @@ class SubscriptionManager:
                 subscription = stripe.Subscription.modify(
                     subscription_id,
                     cancel_at_period_end=True,
-                    idempotency_key=idempotency_key
+                    idempotency_key=idempotency_key,
+                    **self.stripe_opts,
                 )
                 logger.info(f"Subscription {subscription_id} will cancel at period end")
             else:
                 subscription = stripe.Subscription.delete(
                     subscription_id,
-                    idempotency_key=idempotency_key
+                    idempotency_key=idempotency_key,
+                    **self.stripe_opts,
                 )
                 logger.info(f"Subscription {subscription_id} canceled immediately")
             
@@ -575,10 +666,23 @@ class SubscriptionManager:
         self,
         subscription_id: str,
         new_price_id: str,
-        idempotency_key: Optional[str] = None
+        idempotency_key: Optional[str] = None,
+        proration_behavior: Optional[str] = None,
+        payment_behavior: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Update subscription to new price/plan.
+
+        ``proration_behavior`` / ``payment_behavior`` default to
+        ``PAYMENTSVC_UPGRADE_PRORATION_BEHAVIOR`` ('always_invoice') and
+        ``PAYMENTSVC_UPGRADE_PAYMENT_BEHAVIOR`` ('pending_if_incomplete').
+        With pending_if_incomplete a proration payment that fails leaves the
+        subscription on its old price and the returned subscription carries
+        ``pending_update``; callers must check it (see
+        ``upgrade_payment_problem``) instead of assuming success.
+
+        The returned subscription is a plain dict with ``latest_invoice``
+        expanded.
         
         Extension points:
         - Hook: before_subscription_update
@@ -608,7 +712,7 @@ class SubscriptionManager:
             # stripe-python 12+ `subscription['items']` style access on a
             # StripeObject is unreliable, and attribute access `.items`
             # collides with the dict method of the same name.
-            subscription = _as_plain_dict(stripe.Subscription.retrieve(subscription_id))
+            subscription = _as_plain_dict(stripe.Subscription.retrieve(subscription_id, **self.stripe_opts))
             items = ((subscription.get('items') or {}).get('data')) or []
             if not items:
                 raise ValueError(f"Subscription {subscription_id} has no items to update")
@@ -617,17 +721,26 @@ class SubscriptionManager:
             # first item (the historical behavior).
             target_item = items[0]
 
-            stripe.Subscription.modify(
-                subscription_id,
+            proration = proration_behavior or self.config.get(
+                'PAYMENTSVC_UPGRADE_PRORATION_BEHAVIOR') or 'always_invoice'
+            payment = payment_behavior or self.config.get(
+                'PAYMENTSVC_UPGRADE_PAYMENT_BEHAVIOR') or 'pending_if_incomplete'
+            modify_kwargs = dict(
                 items=[{
                     'id': target_item['id'],
                     'price': new_price_id,
                 }],
-                proration_behavior='always_invoice',
-                idempotency_key=idempotency_key
+                proration_behavior=proration,
+                idempotency_key=idempotency_key,
+                **self.stripe_opts,
             )
-            
-            updated_subscription = stripe.Subscription.retrieve(subscription_id)
+            if payment:
+                modify_kwargs['payment_behavior'] = payment
+            stripe.Subscription.modify(subscription_id, **modify_kwargs)
+
+            # latest_invoice is expanded so the route can tell a failed
+            # proration payment from a success without another call.
+            updated_subscription = self.retrieve_subscription(subscription_id, expand=['latest_invoice'])
             
             # HOOK: after_subscription_update
             self.hook_manager.trigger(
@@ -651,4 +764,44 @@ class SubscriptionManager:
         except stripe.error.StripeError as e:
             logger.error(f"Stripe error updating subscription: {e}")
             raise
+
+    def upgrade_payment_problem(self, subscription: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Why a plan change did not go through, or None when it did.
+
+        Returns ``{'code': 'requires_action' | 'payment_failed',
+        'client_secret': ..., 'hosted_invoice_url': ..., 'invoice_id': ...}``.
+
+        A failed payment shows up as ``pending_update`` (with
+        ``payment_behavior='pending_if_incomplete'``) or, with other payment
+        behaviors, as the subscription dropping to past_due / incomplete /
+        unpaid with an open latest invoice.
+        """
+        subscription = as_plain(subscription) or {}
+        invoice = subscription.get('latest_invoice')
+        invoice = invoice if isinstance(invoice, dict) else {}
+        pending = subscription.get('pending_update')
+        unpaid_invoice = invoice.get('status') in ('open', 'uncollectible') and (
+            invoice.get('amount_remaining') or invoice.get('amount_due'))
+        degraded = subscription.get('status') in ('past_due', 'incomplete', 'unpaid') and unpaid_invoice
+        if not pending and not degraded:
+            return None
+
+        problem = {
+            'code': 'payment_failed',
+            'client_secret': None,
+            'hosted_invoice_url': invoice.get('hosted_invoice_url'),
+            'invoice_id': invoice.get('id'),
+        }
+        from flask_headless_payments.stripe_compat import invoice_payment_intent_id
+        pi_id = invoice_payment_intent_id(invoice)
+        if pi_id:
+            try:
+                pi = as_plain(stripe.PaymentIntent.retrieve(pi_id, **self.stripe_opts)) or {}
+            except stripe.error.StripeError as e:
+                logger.warning(f"Could not read PaymentIntent {pi_id} for a failed plan change: {e}")
+                pi = {}
+            if pi.get('status') == 'requires_action':
+                problem['code'] = 'requires_action'
+                problem['client_secret'] = pi.get('client_secret')
+        return problem
 

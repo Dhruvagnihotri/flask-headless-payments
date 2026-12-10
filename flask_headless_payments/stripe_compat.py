@@ -421,6 +421,84 @@ def metadata_user_id(stripe_object) -> Optional[str]:
     return None
 
 
+def metadata_app(stripe_object) -> Optional[str]:
+    """``metadata.app`` (PAYMENTSVC_APP_ID stamp) from the object or its
+    subscription details, or None when no app stamp is present."""
+    plain = _dict(as_plain(stripe_object))
+    candidates = (
+        _dict(plain.get('metadata')),
+        _dict(_dict(plain.get('subscription_details')).get('metadata')),
+        _dict(_dict(_dict(plain.get('parent')).get('subscription_details')).get('metadata')),
+    )
+    for meta in candidates:
+        raw = meta.get('app')
+        if raw not in (None, ''):
+            return str(raw)
+    return None
+
+
+def subscription_price(sub) -> Optional[Dict[str, Any]]:
+    """The first item's price object (plans are single-item subscriptions)."""
+    for item in _list_data(_dict(as_plain(sub)).get('items')):
+        price = item.get('price') or item.get('plan')
+        if isinstance(price, dict):
+            return price
+        if isinstance(price, str):
+            return {'id': price}
+    return None
+
+
+def price_interval(price) -> Optional[str]:
+    """``'month'`` / ``'year'`` (or another Stripe interval) for a recurring price."""
+    plain = _dict(as_plain(price))
+    recurring = _dict(plain.get('recurring'))
+    interval = recurring.get('interval') or plain.get('interval')
+    return interval if isinstance(interval, str) and interval else None
+
+
+# ---------------------------------------------------------------------------
+# Request options and API versions
+# ---------------------------------------------------------------------------
+
+def configured_api_version(config) -> Optional[str]:
+    """The Stripe API version this package should send, or None."""
+    config = config or {}
+    return config.get('PAYMENTSVC_STRIPE_API_VERSION') or config.get('STRIPE_API_VERSION') or None
+
+
+def request_options(config) -> Dict[str, str]:
+    """Per-request ``api_key`` / ``stripe_version`` for this package's calls.
+
+    Passing them per call means the package never depends on (or fights
+    over) the process-global ``stripe.api_key`` / ``stripe.api_version``,
+    so two PaymentSvc instances with different keys, or a host app pinned
+    to another API version, do not interfere. Empty when nothing is
+    configured, in which case stripe-python's globals apply.
+    """
+    config = config or {}
+    opts = {}
+    key = config.get('STRIPE_API_KEY')
+    if key:
+        opts['api_key'] = key
+    version = configured_api_version(config)
+    if version:
+        opts['stripe_version'] = version
+    return opts
+
+
+def effective_api_version(config=None) -> Optional[str]:
+    """API version a call made with ``request_options(config)`` will use."""
+    import stripe
+    return configured_api_version(config) or getattr(stripe, 'api_version', None)
+
+
+def api_version_at_least(version: Optional[str], minimum: str) -> bool:
+    """Compare Stripe API versions by their date prefix (``YYYY-MM-DD``)."""
+    if not version:
+        return False
+    return str(version)[:10] >= minimum[:10]
+
+
 __all__ = [
     'LIVE_SUBSCRIPTION_STATUSES',
     'ACCESS_GRANTING_STATUSES',
@@ -444,4 +522,11 @@ __all__ = [
     'normalize_payment_intent',
     'normalize_event_object',
     'metadata_user_id',
+    'metadata_app',
+    'subscription_price',
+    'price_interval',
+    'configured_api_version',
+    'request_options',
+    'effective_api_version',
+    'api_version_at_least',
 ]

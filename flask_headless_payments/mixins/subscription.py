@@ -8,11 +8,100 @@ Uses SQLAlchemy's declared_attr pattern so columns are automatically
 created when the mixin is inherited - no manual column definition needed.
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy import Column, String, DateTime, Boolean, JSON
 from sqlalchemy.orm import declared_attr
 
 from flask_headless_payments.stripe_compat import ACCESS_GRANTING_STATUSES
+
+#: Key inside ``subscription_metadata`` where this package records the
+#: subscription's price and billing interval. App keys are left alone.
+PAYMENTSVC_METADATA_KEY = 'paymentsvc'
+
+
+def _config():
+    try:
+        from flask import current_app, has_app_context
+        if has_app_context():
+            return current_app.config
+    except Exception:  # pragma: no cover - flask always importable here
+        pass
+    return {}
+
+
+def _config_int(key, default):
+    try:
+        return int(_config().get(key, default) or 0)
+    except (TypeError, ValueError):
+        return default
+
+
+def _config_bool(key, default):
+    value = _config().get(key, default)
+    return default if value is None else bool(value)
+
+
+def _resolve_plan_manager(plan_manager=None):
+    if plan_manager is not None:
+        return plan_manager
+    try:
+        from flask import current_app, has_app_context
+        if has_app_context():
+            svc = current_app.extensions.get('paymentsvc')
+            return getattr(svc, 'plan_manager', None)
+    except Exception:  # pragma: no cover
+        pass
+    return None
+
+
+def _iso_utc(value):
+    return value.isoformat() + 'Z' if value is not None else None
+
+
+def subscription_contract_fields(user, plan_manager=None):
+    """``billing_interval``, ``effective_plan``, ``access_expires_at`` and
+    ``entitlements`` for /subscription (react-headless-payments contract).
+
+    Works for any user object with the SubscriptionMixin columns.
+    """
+    plan_manager = _resolve_plan_manager(plan_manager)
+    free_plan = _config().get('PAYMENTSVC_FREE_PLAN_ID') or 'free'
+
+    check = getattr(user, 'has_active_access', None)
+    has_access = bool(check()) if callable(check) else False
+    plan_name = getattr(user, 'plan_name', None) or free_plan
+    effective = plan_name if has_access else free_plan
+    has_sub = bool(getattr(user, 'stripe_subscription_id', None))
+
+    interval = None
+    if has_sub:
+        meta = getattr(user, 'subscription_metadata', None)
+        recorded = meta.get(PAYMENTSVC_METADATA_KEY) if isinstance(meta, dict) else None
+        if isinstance(recorded, dict):
+            interval = recorded.get('billing_interval')
+            if not interval and plan_manager is not None:
+                interval = plan_manager.interval_for_price_id(recorded.get('price_id'))
+        if not interval and plan_manager is not None:
+            # Nothing recorded yet (subscribed before 0.3.0): a plan with a
+            # single recurring price can only be on that interval.
+            intervals = plan_manager.billing_intervals(plan_name)
+            if len(intervals) == 1:
+                interval = intervals[0]
+
+    expires = None
+    if has_access and not has_sub:
+        expires = _iso_utc(getattr(user, 'current_period_end', None))
+
+    entitlements = []
+    if plan_manager is not None:
+        entitlements = list(plan_manager.get_plan_features(effective) or [])
+
+    return {
+        'billing_interval': interval,
+        'effective_plan': effective,
+        'access_expires_at': expires,
+        'entitlements': entitlements,
+    }
 
 
 class SubscriptionMixin:
@@ -91,19 +180,34 @@ class SubscriptionMixin:
     # access_type() names the combination for clients.
 
     def has_active_access(self):
-        """True when the user's plan status currently grants access.
+        """True when the user may use paid features right now.
 
-        This is the pre-0.3.0 ``is_subscribed()`` behavior and stays the
-        basis for plan gating, so one-time and manual grants keep working.
+        * ``active`` / ``trialing`` with a linked subscription: yes.
+        * ``active`` / ``trialing`` without one (a one-time pass, an admin
+          grant) needs a non-free plan, and ends at ``current_period_end``
+          when that is set (``PAYMENTSVC_ENFORCE_ACCESS_EXPIRY``, default on).
+        * ``past_due`` with a linked subscription keeps access for
+          ``PAYMENTSVC_PAST_DUE_GRACE_DAYS`` after ``current_period_end``
+          (default 0: no grace, the historical behavior).
         """
-        if not self.plan_status or self.plan_status not in ACCESS_GRANTING_STATUSES:
+        status = self.plan_status
+        has_sub = bool(getattr(self, 'stripe_subscription_id', None))
+        if status == 'past_due' and has_sub:
+            grace = _config_int('PAYMENTSVC_PAST_DUE_GRACE_DAYS', 0)
+            end = getattr(self, 'current_period_end', None)
+            return bool(grace > 0 and end is not None and datetime.utcnow() < end + timedelta(days=grace))
+        if not status or status not in ACCESS_GRANTING_STATUSES:
             return False
-        # plan_status defaults to 'active' for every new user, so a status
-        # alone is not paid access: require a linked subscription or a
-        # non-free plan (a pass or manual grant).
-        if getattr(self, 'stripe_subscription_id', None):
+        if has_sub:
             return True
-        return (self.plan_name or 'free') != 'free'
+        # plan_status defaults to 'active' for every new user, so a status
+        # alone is not paid access: require a non-free plan.
+        if (self.plan_name or 'free') == 'free':
+            return False
+        end = getattr(self, 'current_period_end', None)
+        if end is not None and _config_bool('PAYMENTSVC_ENFORCE_ACCESS_EXPIRY', True):
+            return datetime.utcnow() < end
+        return True
 
     def has_recurring_subscription(self):
         """True when a live recurring Stripe subscription backs the access."""
@@ -135,7 +239,7 @@ class SubscriptionMixin:
         if status == 'active':
             if has_sub:
                 return 'subscription'
-            if (self.plan_name or 'free') != 'free':
+            if self.has_active_access():
                 return 'non_recurring'
             return 'none'
         if status == 'past_due' and has_sub:
@@ -175,9 +279,13 @@ class SubscriptionMixin:
         delta = self.current_period_end - datetime.utcnow()
         return max(0, delta.days)
     
-    def to_subscription_dict(self):
-        """Convert subscription info to dictionary."""
-        return {
+    def to_subscription_dict(self, plan_manager=None):
+        """Convert subscription info to dictionary.
+
+        ``plan_manager`` (optional) supplies the plan config for
+        ``effective_plan`` / ``entitlements``; defaults to the app's PaymentSvc.
+        """
+        data = {
             'stripe_customer_id': self.stripe_customer_id,
             'stripe_subscription_id': self.stripe_subscription_id,
             'plan_name': self.plan_name,
@@ -194,6 +302,8 @@ class SubscriptionMixin:
             'is_on_trial': self.is_on_trial(),
             'days_until_renewal': self.days_until_renewal(),
         }
+        data.update(subscription_contract_fields(self, plan_manager))
+        return data
     
     def __repr__(self):
         return f'<Subscription plan={self.plan_name} status={self.plan_status}>'

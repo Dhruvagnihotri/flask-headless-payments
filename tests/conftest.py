@@ -39,11 +39,23 @@ class _NoInvoicePayments:
         return {'data': []}
 
 
+def _offline(*_args, **_kwargs):
+    import stripe
+    raise stripe.error.APIConnectionError('network disabled in tests')
+
+
 @pytest.fixture(autouse=True)
 def _no_stripe_network(monkeypatch):
-    """InvoicePayment lookups return nothing unless a test patches them."""
+    """No test reaches Stripe. InvoicePayment lookups return nothing, and the
+    calls the package makes on its own (subscription refetch, open-session
+    listing, ...) fail like an outage unless a test patches them."""
     import stripe
     monkeypatch.setattr(stripe, 'InvoicePayment', _NoInvoicePayments, raising=False)
+    monkeypatch.setattr(stripe.Subscription, 'retrieve', _offline)
+    monkeypatch.setattr(stripe.checkout.Session, 'list', _offline)
+    monkeypatch.setattr(stripe.checkout.Session, 'list_line_items', _offline)
+    monkeypatch.setattr(stripe.PromotionCode, 'list', _offline)
+    monkeypatch.setattr(stripe.PaymentIntent, 'retrieve', _offline)
     yield
 
 
@@ -63,6 +75,7 @@ def build_app(**overrides):
     from flask_headless_payments import PaymentSvc, SubscriptionMixin
 
     config = overrides.pop('config', {})
+    plans = overrides.pop('plans', PLANS)
     payments_kwargs = overrides
 
     app = Flask(__name__)
@@ -89,7 +102,7 @@ def build_app(**overrides):
         first_name = db.Column(db.String(100))
 
     with app.app_context():
-        payments = PaymentSvc(app, user_model=User, plans=PLANS, **payments_kwargs)
+        payments = PaymentSvc(app, user_model=User, plans=plans, **payments_kwargs)
     return app, db, User, payments
 
 

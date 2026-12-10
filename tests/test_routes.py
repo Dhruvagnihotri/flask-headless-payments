@@ -101,7 +101,10 @@ def test_duplicate_subscription_checkout_is_rejected(client_env):
     user = make_user(db, User, plan_name='pro', plan_status='active', stripe_subscription_id='sub_live')
     resp, captured = _checkout(client, app, user, {'plan': 'pro'}, payments)
     assert resp.status_code == 409
-    assert resp.get_json()['error'] == 'already_subscribed'
+    body = resp.get_json()
+    assert body['code'] == 'already_subscribed'
+    assert body['retryable'] is False
+    assert body['error'] == body['message'] and 'already have' in body['message']
     assert captured == {}
 
 

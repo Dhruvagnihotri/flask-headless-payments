@@ -14,6 +14,8 @@ handlers or callbacks see them, so classic and flexible billing
 gets stored on the webhook_event row.
 """
 
+import json
+import threading
 import time
 import logging
 from datetime import datetime, timedelta
@@ -22,8 +24,11 @@ from typing import Dict, Any, Callable, Optional
 import stripe
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from flask_headless_payments.utils.retry import TRANSIENT_STRIPE_ERRORS
 from flask_headless_payments.stripe_compat import (
     LIVE_SUBSCRIPTION_STATUSES,
+    api_version_at_least,
+    effective_api_version,
     as_plain,
     from_stripe_ts,
     invoice_kind,
@@ -31,11 +36,13 @@ from flask_headless_payments.stripe_compat import (
     invoice_period_end,
     invoice_subscription_id,
     json_safe,
+    metadata_app,
     metadata_user_id,
     normalize_event_object,
     normalize_subscription,
     object_id,
     payment_intent_invoice_id,
+    request_options,
     subscription_price_ids,
 )
 
@@ -73,6 +80,28 @@ _RETRYABLE_DB_MARKERS = (
     'deadlock', 'lock wait timeout', 'server has gone away',
     'lost connection', 'could not serialize',
 )
+
+
+#: Callback type fired when a second live subscription arrives for a user
+#: who already has a different live one. Register with
+#: ``register_post_commit_callback(DUPLICATE_SUBSCRIPTION_EVENT, fn)``;
+#: ``fn(subscription, user_model, user)`` gets the NEW (unlinked) subscription.
+DUPLICATE_SUBSCRIPTION_EVENT = 'paymentsvc.duplicate_subscription'
+
+#: Prefix of webhook_event.error when handlers committed but callbacks
+#: failed; followed by JSON with the user and the failed callbacks.
+_CALLBACKS_FAILED_MARKER = '[paymentsvc:callbacks_failed]'
+
+
+def _parse_callback_marker(error) -> Optional[Dict[str, Any]]:
+    if not isinstance(error, str) or not error.startswith(_CALLBACKS_FAILED_MARKER):
+        return None
+    payload = error[len(_CALLBACKS_FAILED_MARKER):].split('\n', 1)[0]
+    try:
+        info = json.loads(payload)
+    except ValueError:
+        return {}
+    return info if isinstance(info, dict) else {}
 
 
 def _is_retryable_db_error(exc: Exception) -> bool:
@@ -120,6 +149,12 @@ class WebhookManager:
         self.config = config if config is not None else {}
         self.event_handlers = {}
         self.post_commit_callbacks = {}  # For business logic after successful commit
+        self._local = threading.local()
+
+    @property
+    def stripe_opts(self) -> Dict[str, str]:
+        """Per-request Stripe ``api_key`` / ``stripe_version``."""
+        return request_options(self.config)
 
     # ------------------------------------------------------------------
     # Registration
@@ -199,7 +234,8 @@ class WebhookManager:
     # Processing
     # ------------------------------------------------------------------
 
-    def process_event(self, event: Dict[str, Any], _max_deadlock_retries: int = 3) -> bool:
+    def process_event(self, event: Dict[str, Any], _max_deadlock_retries: int = 3, *,
+                      run_callbacks: bool = True) -> bool:
         """
         Process a webhook event, retrying on transient DB errors.
 
@@ -209,11 +245,24 @@ class WebhookManager:
         stripe_event_id index can deadlock or hit lock wait timeouts under
         InnoDB; those are retried here instead of relying on Stripe's
         redelivery schedule. Lost connections are retried too.
+
+        Returns False when the event must be retried (the route answers 500
+        so Stripe redelivers it): a handler error, or (with
+        ``PAYMENTSVC_RETRY_FAILED_CALLBACKS``, default on) a post-commit
+        callback that raised. On redelivery after a callback failure the
+        handlers are NOT run again (their changes are already committed);
+        only the callbacks that failed run again, with the same user.
+
+        ``run_callbacks=False`` applies the handlers only (for replay jobs
+        that run their own follow-up). An event without an ``id`` (a
+        synthetic replay) is processed without an idempotency row.
         """
         event = as_plain(event)
+        if not event.get('id'):
+            return self._process_unrecorded(event, run_callbacks=run_callbacks)
         for attempt in range(_max_deadlock_retries):
             try:
-                return self._process_event_once(event)
+                return self._process_event_once(event, run_callbacks=run_callbacks)
             except OperationalError as e:
                 self._safe_rollback()
                 if not _is_retryable_db_error(e) or attempt == _max_deadlock_retries - 1:
@@ -251,7 +300,73 @@ class WebhookManager:
             self._safe_rollback()
             return False
 
-    def _process_event_once(self, event: Dict[str, Any]) -> bool:
+    # -- shared-account filter ------------------------------------------
+
+    @property
+    def app_id(self) -> Optional[str]:
+        value = self.config.get('PAYMENTSVC_APP_ID')
+        return str(value) if value else None
+
+    def _is_foreign_object(self, obj: Dict[str, Any]) -> bool:
+        """True when PAYMENTSVC_APP_ID is set and the object is stamped for another app."""
+        if not self.app_id or not isinstance(obj, dict):
+            return False
+        stamped = metadata_app(obj)
+        return stamped is not None and stamped != self.app_id
+
+    def _metadata_link_allowed(self, obj: Dict[str, Any]) -> bool:
+        """May ``metadata.user_id`` identify the user for this object?
+
+        With PAYMENTSVC_APP_ID set the object must carry our app stamp.
+        Without it, only objects that have no Stripe customer at all qualify
+        (a customerless one-time purchase): an object whose customer we do
+        not know is more likely another app's than ours.
+        """
+        if self.app_id:
+            return metadata_app(obj) == self.app_id
+        return not object_id(obj.get('customer'))
+
+    # -- processing -------------------------------------------------------
+
+    def _dispatch(self, event_type: str, event_data: Dict[str, Any]) -> Optional[Any]:
+        """Run the custom or default handler; return the affected user.
+
+        A custom handler (register_handler) may return the affected user
+        instance; it is then passed to post-commit callbacks. Any other
+        return value is ignored, as before 0.3.0.
+        """
+        if event_type in self.event_handlers:
+            result = self.event_handlers[event_type](event_data, self.db, self.user_model, commit=False)
+            if result is not None and isinstance(result, self.user_model):
+                return result
+            return None
+        return self._handle_default_event(event_type, event_data, commit=False)
+
+    def _process_unrecorded(self, event: Dict[str, Any], run_callbacks: bool = True) -> bool:
+        event_type = event.get('type')
+        raw_object = self._raw_object(event)
+        event_data = normalize_event_object(event_type, raw_object)
+        self._local.duplicates = []
+        try:
+            if self._is_foreign_object(event_data):
+                return True
+            affected_user = self._dispatch(event_type, event_data)
+            self.db.session.commit()
+        except Exception as e:
+            self._safe_rollback()
+            logger.exception(f"Failed to process synthetic {event_type} event: {e}")
+            return False
+        if not run_callbacks:
+            return True
+        failures = self._run_post_commit_callbacks(event_type, event_data, affected_user)
+        self._fire_duplicate_callbacks()
+        return not (failures and self._retry_callbacks)
+
+    @property
+    def _retry_callbacks(self) -> bool:
+        return bool(self.config.get('PAYMENTSVC_RETRY_FAILED_CALLBACKS', True))
+
+    def _process_event_once(self, event: Dict[str, Any], run_callbacks: bool = True) -> bool:
         """
         Process a webhook event in a single transaction. One attempt; see
         process_event() for the retry wrapper callers should use.
@@ -262,12 +377,14 @@ class WebhookManager:
         raw_object = self._raw_object(event)
         event_data = normalize_event_object(event_type, raw_object)
         affected_user = None
+        self._local.duplicates = []
 
         # Idempotency claim. SELECT ... FOR UPDATE on an existing row blocks
         # a concurrent redelivery of the same event until we finish.
         existing = self.webhook_event_model.query.filter_by(
             stripe_event_id=event_id
         ).with_for_update().first()
+        resume = None
         if existing is not None:
             if existing.processed:
                 self.db.session.commit()
@@ -276,7 +393,12 @@ class WebhookManager:
                     f"({event_type}), already processed at {existing.processed_at}"
                 )
                 return True
-            logger.warning(f"Re-processing previously failed webhook event {event_id} ({event_type})")
+            resume = _parse_callback_marker(getattr(existing, 'error', None))
+            if resume is None:
+                logger.warning(f"Re-processing previously failed webhook event {event_id} ({event_type})")
+
+        if resume is not None:
+            return self._resume_callbacks(existing, event_type, event_data, resume, run_callbacks)
 
         try:
             if existing is None:
@@ -299,10 +421,14 @@ class WebhookManager:
                 webhook_event.data = raw_object
                 webhook_event.error = None
 
-            if event_type in self.event_handlers:
-                self.event_handlers[event_type](event_data, self.db, self.user_model, commit=False)
+            if self._is_foreign_object(event_data):
+                logger.info(
+                    f"Ignoring {event_type} {event_data.get('id')!r}: metadata.app="
+                    f"{metadata_app(event_data)!r} is not this app ({self.app_id!r})"
+                )
+                run_callbacks = False
             else:
-                affected_user = self._handle_default_event(event_type, event_data, commit=False)
+                affected_user = self._dispatch(event_type, event_data)
 
             webhook_event.processed = True
             webhook_event.processed_at = datetime.utcnow()
@@ -329,27 +455,134 @@ class WebhookManager:
             return False
 
         logger.info(f"Successfully processed event {event_id} of type {event_type}")
-        self._run_post_commit_callbacks(event_type, event_data, affected_user)
-        return True
+        if not run_callbacks:
+            return True
+        failures = self._run_post_commit_callbacks(event_type, event_data, affected_user)
+        self._fire_duplicate_callbacks()
+        return self._settle_callback_failures(event_id, affected_user, failures)
 
-    def _run_post_commit_callbacks(self, event_type: str, event_data: Dict[str, Any], user: Any):
+    def _resume_callbacks(self, row, event_type, event_data, resume, run_callbacks) -> bool:
+        """Redelivery of an event whose handlers committed but whose callbacks failed."""
+        event_id = row.stripe_event_id
+        logger.warning(
+            f"Re-running failed post-commit callbacks for {event_id} ({event_type}); "
+            f"handlers already applied"
+        )
+        row.processed = True
+        row.processed_at = datetime.utcnow()
+        row.error = None
+        self.db.session.commit()
+        if not run_callbacks:
+            return True
+        user = self._user_by_id(resume.get('user_id')) if resume.get('user_id') not in (None, '') else None
+        if user is not None:
+            if 'prev_plan_status' in resume:
+                user._prev_plan_status = resume.get('prev_plan_status')
+            if 'prev_cancel_at_period_end' in resume:
+                user._prev_cancel_at_period_end = resume.get('prev_cancel_at_period_end')
+        failures = self._run_post_commit_callbacks(event_type, event_data, user, only=resume.get('failed'))
+        return self._settle_callback_failures(event_id, user, failures)
+
+    def _settle_callback_failures(self, event_id, user, failures) -> bool:
+        if not failures:
+            return True
+        if not self._retry_callbacks:
+            # Pre-0.3.0 behavior: logged and dropped.
+            return True
+        info = {
+            'user_id': None if user is None else str(user.id),
+            'failed': [{'index': f['index'], 'name': f['name']} for f in failures],
+        }
+        if user is not None:
+            if hasattr(user, '_prev_plan_status'):
+                info['prev_plan_status'] = user._prev_plan_status
+            if hasattr(user, '_prev_cancel_at_period_end'):
+                info['prev_cancel_at_period_end'] = bool(user._prev_cancel_at_period_end)
+        details = '; '.join(f"{f['name']}: {f['error']}" for f in failures)
+        try:
+            row = self.webhook_event_model.query.filter_by(
+                stripe_event_id=event_id).with_for_update().first()
+            if row is not None:
+                row.processed = False
+                row.error = f"{_CALLBACKS_FAILED_MARKER}{json.dumps(info, default=str)}\n{details}"
+                self.db.session.commit()
+        except Exception as e:
+            self._safe_rollback()
+            logger.error(f"Could not mark event {event_id} for callback retry: {e}")
+        logger.error(
+            f"Post-commit callback(s) failed for event {event_id}; returning failure so "
+            f"Stripe redelivers it: {details}"
+        )
+        return False
+
+    @staticmethod
+    def _callback_name(callback) -> str:
+        inner = getattr(callback, '__wrapped__', callback)
+        return getattr(inner, '__qualname__', None) or getattr(inner, '__name__', None) or repr(inner)
+
+    @staticmethod
+    def _session_paid(event_type: str, session: Dict[str, Any]) -> bool:
+        if event_type == 'checkout.session.async_payment_succeeded':
+            return True
+        if event_type in ('checkout.session.async_payment_failed', 'checkout.session.expired'):
+            return False
+        return session.get('payment_status') in ('paid', 'no_payment_required')
+
+    def _run_post_commit_callbacks(self, event_type: str, event_data: Dict[str, Any], user: Any,
+                                   only=None):
         """
         Run post-commit callbacks for business logic.
 
         Each callback is isolated: a failure is logged, the session is rolled
         back so the next callback (and the next request on this worker) does
-        not inherit a poisoned transaction, and the remaining callbacks still run.
+        not inherit a poisoned transaction, and the remaining callbacks still
+        run. Returns the failures (``[{'index', 'name', 'error'}]``).
+
+        ``checkout.session.*`` payloads get a ``paid`` boolean (True when
+        the money is in: payment_status paid / no_payment_required, or the
+        async_payment_succeeded event).
+
+        ``only``: ``[{'index', 'name'}]`` from an earlier failure; runs just
+        those callbacks when they still match the registration list, else all.
         """
         callbacks = self.post_commit_callbacks.get(event_type)
         if not callbacks:
-            return
+            return []
         event_data = normalize_event_object(event_type, event_data)
-        for callback in callbacks:
+        if isinstance(event_data, dict) and (event_type or '').startswith('checkout.session.'):
+            event_data = dict(event_data)
+            event_data['paid'] = self._session_paid(event_type, event_data)
+
+        selected = range(len(callbacks))
+        if only:
+            wanted = [
+                entry.get('index') for entry in only
+                if isinstance(entry, dict) and isinstance(entry.get('index'), int)
+                and entry['index'] < len(callbacks)
+                and self._callback_name(callbacks[entry['index']]) == entry.get('name')
+            ]
+            if wanted and len(wanted) == len(only):
+                selected = wanted
+
+        failures = []
+        for index in selected:
+            callback = callbacks[index]
             try:
                 callback(event_data, self.user_model, user)
             except Exception as e:
                 logger.exception(f"Post-commit callback failed for {event_type}: {e}")
                 self._safe_rollback()
+                failures.append({'index': index, 'name': self._callback_name(callback),
+                                 'error': f"{type(e).__name__}: {e}"})
+        return failures
+
+    def _fire_duplicate_callbacks(self):
+        """Run 'paymentsvc.duplicate_subscription' callbacks for duplicates
+        detected while handling this event (see _should_apply_subscription)."""
+        duplicates = getattr(self._local, 'duplicates', None) or []
+        self._local.duplicates = []
+        for subscription, user in duplicates:
+            self._run_post_commit_callbacks(DUPLICATE_SUBSCRIPTION_EVENT, subscription, user)
 
     def _log_webhook_error(self, event_id: str, event_type: str, event_data: Dict[str, Any], error: str):
         """
@@ -397,12 +630,22 @@ class WebhookManager:
         event_data = normalize_event_object(event_type, event_data)
         handler = {
             'checkout.session.completed': self._handle_checkout_completed,
+            'checkout.session.async_payment_succeeded': self._handle_checkout_async_succeeded,
+            'checkout.session.async_payment_failed': self._handle_checkout_other,
+            'checkout.session.expired': self._handle_checkout_other,
             'customer.subscription.created': self._handle_subscription_created,
             'customer.subscription.updated': self._handle_subscription_updated,
+            'customer.subscription.paused': self._handle_subscription_updated,
+            'customer.subscription.resumed': self._handle_subscription_updated,
             'customer.subscription.deleted': self._handle_subscription_deleted,
+            'customer.subscription.trial_will_end': self._handle_subscription_notice,
             'invoice.payment_succeeded': self._handle_invoice_paid,
-            'payment_intent.succeeded': self._handle_payment_intent_succeeded,
             'invoice.payment_failed': self._handle_invoice_failed,
+            'invoice.payment_action_required': self._handle_invoice_notice,
+            'payment_intent.succeeded': self._handle_payment_intent_succeeded,
+            'charge.refunded': self._handle_charge_refunded,
+            'charge.dispute.created': self._handle_dispute_created,
+            'radar.early_fraud_warning.created': self._handle_charge_notice,
         }.get(event_type)
         if handler is None:
             logger.info(f"No default handler for event type: {event_type}")
@@ -419,13 +662,37 @@ class WebhookManager:
             return None
         return self.user_model.query.filter_by(stripe_customer_id=customer_id).first()
 
+    def _pk_python_type(self):
+        try:
+            return self.user_model.__mapper__.primary_key[0].type.python_type
+        except Exception:  # pragma: no cover - unusual custom key types
+            return None
+
     def _user_by_id(self, raw_user_id) -> Optional[Any]:
+        """User for a ``metadata.user_id`` value (always a string at Stripe).
+
+        Coerced to the primary key's Python type, so integer, UUID-string
+        and other string keys all work.
+        """
         if raw_user_id in (None, ''):
             return None
+        key = raw_user_id
+        pk_type = self._pk_python_type()
         try:
-            return self.user_model.query.get(int(raw_user_id))
-        except (TypeError, ValueError):
+            if pk_type is int:
+                key = int(raw_user_id)
+            elif pk_type is str:
+                key = str(raw_user_id)
+            elif pk_type is not None and not isinstance(raw_user_id, pk_type):
+                key = pk_type(raw_user_id)
+        except (TypeError, ValueError, AttributeError):
             logger.warning(f"metadata.user_id={raw_user_id!r} is not a valid id - ignoring")
+            return None
+        try:
+            return self.user_model.query.get(key)
+        except Exception as e:
+            logger.warning(f"Could not load user {raw_user_id!r}: {e}")
+            self._safe_rollback()
             return None
 
     def _is_own_subscription(self, subscription: Dict[str, Any]) -> bool:
@@ -461,6 +728,12 @@ class WebhookManager:
                 f"subscription {subscription.get('id')!r} has no price from the configured plans"
             )
             return None
+        if self.app_id and self.app_id not in (metadata_app(stripe_object), metadata_app(subscription)):
+            logger.info(
+                f"Not linking customer {customer_id} to user {raw_uid!r} from metadata: "
+                f"metadata.app does not match PAYMENTSVC_APP_ID={self.app_id!r}"
+            )
+            return None
         user = self._user_by_id(raw_uid)
         if user is None:
             return None
@@ -481,13 +754,29 @@ class WebhookManager:
 
         Customer chain first, then ``metadata.user_id`` on the object or on
         its subscription details (subscription invoices carry the
-        subscription's metadata there). Returns None if neither resolves;
-        callers must handle that (see _upsert_payment_record).
+        subscription's metadata there), subject to _metadata_link_allowed.
+        Returns None if neither resolves; callers must handle that (see
+        _upsert_payment_record).
         """
         user = self._user_by_customer(stripe_object.get('customer'))
         if user:
             return user
-        return self._user_by_id(metadata_user_id(stripe_object))
+        raw_uid = metadata_user_id(stripe_object)
+        if raw_uid is None:
+            return None
+        if not self._metadata_link_allowed(stripe_object):
+            logger.info(
+                f"Not resolving {stripe_object.get('object') or 'object'} {stripe_object.get('id')!r} "
+                f"to user {raw_uid!r} from metadata: unknown customer "
+                f"{object_id(stripe_object.get('customer'))!r} without a matching app stamp"
+            )
+            return None
+        return self._user_by_id(raw_uid)
+
+    def _user_for_payment_row(self, row) -> Optional[Any]:
+        if row is None:
+            return None
+        return self._user_by_id(getattr(row, 'user_id', None))
 
     # ------------------------------------------------------------------
     # Checkout and subscriptions
@@ -497,21 +786,61 @@ class WebhookManager:
         """Optionally replace an event payload with the live subscription.
 
         Stripe does not guarantee event order. With
-        ``PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS`` enabled every
-        subscription event applies the subscription's current state from the
-        API, so a late, stale ``customer.subscription.updated`` can never
-        roll the user back. Off by default (one API call per event).
+        ``PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS`` (on by default since
+        0.3.0) every subscription event applies the subscription's current
+        state from the API, so a late, stale ``customer.subscription.updated``
+        can never roll the user back. One API call per event; when it fails
+        the event payload is used, as before.
         """
-        if not self.config.get('PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS'):
+        if not self._refetch_enabled:
             return subscription
         sub_id = subscription.get('id')
         if not sub_id:
             return subscription
         try:
-            return normalize_subscription(stripe.Subscription.retrieve(sub_id))
+            return normalize_subscription(stripe.Subscription.retrieve(sub_id, **self.stripe_opts))
         except stripe.error.StripeError as e:
             logger.warning(f"Could not refetch subscription {sub_id}, using event payload: {e}")
             return subscription
+
+    @property
+    def _refetch_enabled(self) -> bool:
+        return bool(self.config.get('PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS', True))
+
+    def _subscription_still_live(self, subscription_id) -> bool:
+        """Is the user's currently linked subscription still live at Stripe?
+
+        Used before treating a new live subscription as a duplicate: when
+        the old one's ``deleted`` event is merely late, the new one is a
+        legitimate resubscribe and must be linked. Falls back to "yes" (the
+        local state) when refetching is off or the call fails.
+        """
+        if not self._refetch_enabled:
+            return True
+        try:
+            current = normalize_subscription(stripe.Subscription.retrieve(subscription_id, **self.stripe_opts))
+        except stripe.error.StripeError as e:
+            logger.warning(f"Could not refetch subscription {subscription_id}: {e}")
+            return True
+        return current.get('status') in LIVE_SUBSCRIPTION_STATUSES
+
+    def _flag_duplicate(self, user, subscription, context):
+        sub_id = subscription.get('id')
+        logger.error(
+            f"DUPLICATE SUBSCRIPTION: user {user.id} already has live subscription "
+            f"{user.stripe_subscription_id}; keeping it and NOT linking {sub_id} "
+            f"(status {subscription.get('status')!r}). Cancel or refund {sub_id} in Stripe, "
+            f"or enable PAYMENTSVC_AUTO_CANCEL_DUPLICATE_SUBSCRIPTIONS."
+        )
+        if context not in ('created', 'checkout'):
+            return
+        self._local.duplicates = (getattr(self._local, 'duplicates', None) or []) + [(subscription, user)]
+        if self.config.get('PAYMENTSVC_AUTO_CANCEL_DUPLICATE_SUBSCRIPTIONS'):
+            try:
+                self.subscription_manager.cancel_subscription(subscription_id=sub_id, at_period_end=False)
+                logger.error(f"Auto-canceled duplicate subscription {sub_id} for user {user.id} (no refund issued)")
+            except Exception as e:
+                logger.error(f"Auto-cancel of duplicate subscription {sub_id} failed: {e}")
 
     def _ledger_says_canceled(self, user, subscription_id) -> bool:
         if not self.subscription_event_model or not subscription_id:
@@ -526,7 +855,7 @@ class WebhookManager:
             logger.debug(f"Subscription ledger lookup failed: {e}")
             return False
 
-    def _should_apply_subscription(self, user, subscription: Dict[str, Any]) -> bool:
+    def _should_apply_subscription(self, user, subscription: Dict[str, Any], context: str = None) -> bool:
         """Guard the user's current-state fields against stale or foreign events.
 
         * A different subscription of the same customer that is no longer
@@ -534,6 +863,11 @@ class WebhookManager:
           not overwrite the user's current live subscription.
         * A subscription already recorded as canceled must not be revived by
           a late ``updated`` event that still says active.
+        * A second LIVE subscription while the user's current one is still
+          live (two Checkout tabs) is a duplicate: the existing link is kept
+          (before 0.3.0 ``stripe_subscription_id`` flipped between the two),
+          it is logged at ERROR and 'paymentsvc.duplicate_subscription'
+          callbacks fire (see _flag_duplicate).
         """
         incoming_id = subscription.get('id')
         incoming_status = subscription.get('status')
@@ -545,6 +879,13 @@ class WebhookManager:
                 f"Ignoring {incoming_status!r} event for subscription {incoming_id} on user "
                 f"{user.id}: current subscription is {current_id}"
             )
+            return False
+
+        if current_id and incoming_id and current_id != incoming_id \
+                and incoming_status in LIVE_SUBSCRIPTION_STATUSES \
+                and getattr(user, 'plan_status', None) in LIVE_SUBSCRIPTION_STATUSES \
+                and self._subscription_still_live(current_id):
+            self._flag_duplicate(user, subscription, context)
             return False
 
         if incoming_status in LIVE_SUBSCRIPTION_STATUSES and self._ledger_says_canceled(user, incoming_id):
@@ -568,25 +909,155 @@ class WebhookManager:
             commit=commit,
         )
 
-    def _handle_checkout_completed(self, session: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+    def _handle_checkout_completed(self, session: Dict[str, Any], commit: bool = False,
+                                   paid: Optional[bool] = None) -> Optional[Any]:
         """
         Handle checkout.session.completed.
 
-        Only subscription-mode sessions change subscription state here; a
-        ``mode='payment'`` session is left to the app's callbacks (and to
-        ``payment_intent.succeeded`` for the Payment row).
+        Subscription sessions: the subscription is retrieved and applied.
+        Payment sessions: the user is resolved for callbacks (before 0.3.0
+        they always got ``user=None``) and, for a plan configured with
+        ``mode: 'payment'``, a paid session records the Payment and grants
+        ``access_days`` of access (see _fulfill_one_time).
         """
         subscription_id = object_id(session.get('subscription'))
-        if not subscription_id:
+        if subscription_id:
+            subscription = normalize_subscription(
+                stripe.Subscription.retrieve(subscription_id, **self.stripe_opts))
+            user = self._user_by_customer(session.get('customer'))
+            if user is None:
+                user = self._link_user_from_metadata(session, subscription)
+            if user and self._should_apply_subscription(user, subscription, context='checkout'):
+                self.subscription_manager.update_user_subscription(user.id, subscription, commit=commit)
+            return user
+
+        user = self._resolve_payment_user(session)
+        if paid is None:
+            paid = session.get('payment_status') in ('paid', 'no_payment_required')
+        if session.get('mode') == 'payment' and paid:
+            self._fulfill_one_time(user, session)
+        if commit:
+            self.db.session.commit()
+        return user
+
+    def _handle_checkout_async_succeeded(self, session: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        """checkout.session.async_payment_succeeded: delayed methods settled."""
+        return self._handle_checkout_completed(session, commit=commit, paid=True)
+
+    def _handle_checkout_other(self, session: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        """async_payment_failed / expired: nothing to change; resolve the user for callbacks."""
+        return self._resolve_payment_user(session)
+
+    # -- one-time products ------------------------------------------------
+
+    def _one_time_plan_for_session(self, session: Dict[str, Any]) -> Optional[str]:
+        if self.plan_manager is None:
+            return None
+        plan_key = (session.get('metadata') or {}).get('plan_name')
+        if plan_key and self.plan_manager.is_one_time_plan(plan_key):
+            return plan_key
+        return None
+
+    def _fulfill_one_time(self, user, session: Dict[str, Any]):
+        """Record the Payment and grant access for a paid one-time plan session.
+
+        Only sessions whose ``metadata.plan_name`` is a ``mode: 'payment'``
+        plan are handled (other one-time sessions stay with the app). The
+        line item price is checked against the plan config first
+        (PAYMENTSVC_VERIFY_ONE_TIME_LINE_ITEMS), so a session from another
+        app on a shared Stripe account cannot grant access here.
+        """
+        plan_key = self._one_time_plan_for_session(session)
+        if not plan_key:
+            return None
+        session_id = session.get('id')
+        if user is None:
+            logger.warning(f"Paid one-time session {session_id} ({plan_key}) has no resolvable user")
             return None
 
-        subscription = normalize_subscription(stripe.Subscription.retrieve(subscription_id))
-        user = self._user_by_customer(session.get('customer'))
-        if user is None:
-            user = self._link_user_from_metadata(session, subscription)
-        if user and self._should_apply_subscription(user, subscription):
-            self.subscription_manager.update_user_subscription(user.id, subscription, commit=commit)
-        return user
+        if self.config.get('PAYMENTSVC_VERIFY_ONE_TIME_LINE_ITEMS', True):
+            expected = self.plan_manager.get_price_id(plan_key)
+            from flask_headless_payments.stripe_compat import as_plain as _plain
+            page = _plain(stripe.checkout.Session.list_line_items(session_id, limit=10, **self.stripe_opts))
+            prices = {object_id((item or {}).get('price')) for item in (page or {}).get('data') or []}
+            if expected not in prices:
+                logger.error(
+                    f"Not granting {plan_key} for session {session_id}: its prices {sorted(p for p in prices if p)} "
+                    f"do not include the configured {expected!r}"
+                )
+                return None
+
+        row = None
+        pi_id = object_id(session.get('payment_intent'))
+        if pi_id:
+            row = self._upsert_payment_record(
+                user=user, payment_intent_id=pi_id, invoice_id=object_id(session.get('invoice')),
+                amount=session.get('amount_total'), currency=session.get('currency'),
+                status='succeeded', description=None,
+            )
+        grant_meta = getattr(row, 'payment_metadata', None) if row is not None else None
+        if isinstance(grant_meta, dict) and (grant_meta.get('paymentsvc_grant') or {}).get('session') == session_id:
+            logger.info(f"Access for session {session_id} was already granted")
+            return row
+
+        grant = self._grant_access(user, plan_key)
+        if grant and row is not None and hasattr(row, 'payment_metadata'):
+            updated = dict(grant_meta) if isinstance(grant_meta, dict) else {}
+            updated['paymentsvc_grant'] = dict(grant, session=session_id)
+            row.payment_metadata = updated
+        return row
+
+    def _grant_access(self, user, plan_key) -> Optional[Dict[str, Any]]:
+        """Give ``access_days`` of non-recurring access, stacking on an unexpired grant.
+
+        A user with a live recurring subscription is left alone (logged): the
+        purchase is recorded and callbacks still run, so the app can decide.
+        """
+        days = self.plan_manager.access_days(plan_key)
+        if not days:
+            return None
+        if getattr(user, 'stripe_subscription_id', None) and \
+                getattr(user, 'plan_status', None) in LIVE_SUBSCRIPTION_STATUSES:
+            logger.warning(
+                f"User {user.id} bought one-time {plan_key} while subscribed "
+                f"({user.stripe_subscription_id}); subscription state left unchanged"
+            )
+            return None
+        now = datetime.utcnow()
+        current_end = getattr(user, 'current_period_end', None)
+        check = getattr(user, 'has_active_access', None)
+        active = bool(check()) if callable(check) else False
+        base = current_end if (active and current_end and current_end > now) else now
+        granted = self.plan_manager.granted_plan(plan_key)
+        user.plan_name = granted
+        user.plan_status = 'active'
+        user.current_period_end = base + timedelta(days=days)
+        if base == now and hasattr(user, 'current_period_start'):
+            user.current_period_start = now
+        logger.info(f"Granted {granted} to user {user.id} until {user.current_period_end} ({plan_key})")
+        return {'plan': granted, 'access_days': days, 'expires_at': user.current_period_end.isoformat()}
+
+    def _revoke_grant(self, user, row, reason: str):
+        """Take back the access period a one-time Payment granted (refund/dispute)."""
+        meta = getattr(row, 'payment_metadata', None)
+        grant = (meta or {}).get('paymentsvc_grant') if isinstance(meta, dict) else None
+        if not grant or grant.get('revoked') or user is None:
+            return
+        if getattr(user, 'stripe_subscription_id', None):
+            logger.info(f"Not revoking one-time access for user {user.id}: a subscription is linked")
+            return
+        now = datetime.utcnow()
+        end = getattr(user, 'current_period_end', None)
+        new_end = end - timedelta(days=int(grant.get('access_days') or 0)) if end else now
+        if new_end <= now:
+            user.current_period_end = now
+            user.plan_name = self.config.get('PAYMENTSVC_FREE_PLAN_ID') or 'free'
+        else:
+            user.current_period_end = new_end
+        updated = dict(meta)
+        updated['paymentsvc_grant'] = dict(grant, revoked=reason)
+        row.payment_metadata = updated
+        logger.warning(f"Revoked one-time access for user {user.id} ({reason})")
 
     def _resolve_subscription_user(self, subscription: Dict[str, Any]) -> Optional[Any]:
         user = self._user_by_customer(subscription.get('customer'))
@@ -598,7 +1069,13 @@ class WebhookManager:
         return self._apply_subscription_event(subscription, 'created', commit=commit)
 
     def _handle_subscription_updated(self, subscription: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        # Also handles customer.subscription.paused / resumed: the payload's
+        # status ('paused' / 'active') is applied like any update.
         return self._apply_subscription_event(subscription, 'updated', commit=commit)
+
+    def _handle_subscription_notice(self, subscription: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        """customer.subscription.trial_will_end: no state change; the user goes to callbacks."""
+        return self._resolve_subscription_user(normalize_subscription(subscription))
 
     def _apply_subscription_event(self, subscription: Dict[str, Any], ledger_type: str,
                                   commit: bool = False) -> Optional[Any]:
@@ -612,7 +1089,7 @@ class WebhookManager:
         # Underscore attributes are not persisted by SQLAlchemy.
         user._prev_plan_status = getattr(user, 'plan_status', None)
         user._prev_cancel_at_period_end = bool(getattr(user, 'cancel_at_period_end', False))
-        if self._should_apply_subscription(user, subscription):
+        if self._should_apply_subscription(user, subscription, context=ledger_type):
             self.subscription_manager.update_user_subscription(user.id, subscription, commit=False)
             self._snapshot(user, ledger_type, subscription.get('id'), commit=commit)
             return user
@@ -822,7 +1299,7 @@ class WebhookManager:
             return query.filter_by(stripe_invoice_id=invoice_id).first()
         return None
 
-    def _lookup_invoice_payment_intent(self, invoice_id: str) -> Optional[str]:
+    def _lookup_invoice_payment_intent(self, invoice_id: str, raise_transient: bool = False) -> Optional[str]:
         """Ask Stripe which PaymentIntent paid an invoice (flexible billing).
 
         Webhook payloads do not include ``invoice.payments`` unless expanded,
@@ -832,10 +1309,22 @@ class WebhookManager:
         without the InvoicePayment resource.
         """
         resource = getattr(stripe, 'InvoicePayment', None)
-        if resource is None or not invoice_id or not stripe.api_key:
+        opts = dict(self.stripe_opts)
+        if resource is None or not invoice_id or not (opts.get('api_key') or stripe.api_key):
             return None
+        # The InvoicePayment API only exists on 2025-03-31.basil and later.
+        if not api_version_at_least(effective_api_version(self.config), '2025-03-31'):
+            opts['stripe_version'] = self.config.get(
+                'PAYMENTSVC_INVOICE_PAYMENT_API_VERSION') or '2025-03-31.basil'
         try:
-            page = as_plain(resource.list(invoice=invoice_id, limit=5))
+            page = as_plain(resource.list(invoice=invoice_id, limit=5, **opts))
+        except TRANSIENT_STRIPE_ERRORS as e:
+            if raise_transient:
+                # Stripe is unreachable: fail the event so it is redelivered
+                # later instead of guessing and risking a duplicate row.
+                raise
+            logger.info(f"InvoicePayment lookup for {invoice_id} failed: {e}")
+            return None
         except Exception as e:
             logger.info(f"InvoicePayment lookup for {invoice_id} failed: {e}")
             return None
@@ -850,7 +1339,7 @@ class WebhookManager:
             fallback = fallback or pi_id
         return fallback
 
-    def _invoice_pi_for_dedupe(self, invoice: Dict[str, Any]) -> Optional[str]:
+    def _invoice_pi_for_dedupe(self, invoice: Dict[str, Any], user=None) -> Optional[str]:
         """PaymentIntent for a subscription invoice, asking Stripe when the
         flexible-billing payload omits it. Without this, a renewal whose
         PaymentIntent carries no ``order_reference`` produced two rows (one
@@ -860,7 +1349,17 @@ class WebhookManager:
             return pi_id
         if self._find_payment(invoice_id=invoice.get('id')) is not None:
             return None  # already recorded; the invoice id match is enough
-        return self._lookup_invoice_payment_intent(invoice.get('id'))
+        pi_id = self._lookup_invoice_payment_intent(invoice.get('id'), raise_transient=True)
+        if pi_id:
+            return pi_id
+        # Lookup gave nothing (old stripe-python, or no InvoicePayment yet).
+        # A row recorded moments ago from payment_intent.succeeded for the
+        # same user and amount, with no invoice yet, is this payment; key on
+        # its PaymentIntent so the upsert updates it instead of inserting a
+        # second row.
+        amount = invoice.get('amount_paid') or invoice.get('amount_due')
+        row = self._recent_unlinked_payment(user, amount, invoice.get('currency')) if user is not None else None
+        return getattr(row, 'stripe_payment_intent_id', None) if row is not None else None
 
     def _recent_unlinked_payment(self, user, amount, currency):
         """Most recent Payment for this user with this amount, a PaymentIntent and
@@ -874,6 +1373,25 @@ class WebhookManager:
             model.user_id == user.id,
             model.stripe_invoice_id.is_(None),
             model.stripe_payment_intent_id.isnot(None),
+            model.amount == amount,
+            model.created_at >= cutoff,
+        )
+        if currency and hasattr(model, 'currency'):
+            query = query.filter(model.currency == currency)
+        return query.order_by(model.id.desc()).first()
+
+    def _recent_invoice_row_without_pi(self, user, amount, currency):
+        """Mirror of _recent_unlinked_payment: a subscription invoice row that
+        was recorded without a PaymentIntent (lookup unavailable), for the
+        same user and amount, within the match window."""
+        model = self.payment_model
+        if user is None or not model or not amount or not hasattr(model, 'created_at'):
+            return None
+        cutoff = datetime.utcnow() - _ONE_TIME_MATCH_WINDOW
+        query = model.query.filter(
+            model.user_id == user.id,
+            model.stripe_invoice_id.isnot(None),
+            model.stripe_payment_intent_id.is_(None),
             model.amount == amount,
             model.created_at >= cutoff,
         )
@@ -976,7 +1494,7 @@ class WebhookManager:
         else:
             self._upsert_payment_record(
                 user=user,
-                payment_intent_id=self._invoice_pi_for_dedupe(invoice),
+                payment_intent_id=self._invoice_pi_for_dedupe(invoice, user),
                 invoice_id=invoice.get('id'),
                 amount=invoice.get('amount_paid'),
                 currency=invoice.get('currency'),
@@ -999,12 +1517,23 @@ class WebhookManager:
         PaymentIntent-then-invoice matching in _upsert_payment_record dedupes.
         """
         user = self._resolve_payment_user(payment_intent)
+        pi_id = payment_intent.get('id')
+        amount = payment_intent.get('amount_received') or payment_intent.get('amount')
+        invoice_id = payment_intent_invoice_id(payment_intent)
+        order_ref = (payment_intent.get('payment_details') or {}).get('order_reference')
+        if not invoice_id and not order_ref and self._find_payment(payment_intent_id=pi_id) is None:
+            # A subscription invoice row recorded without its PaymentIntent
+            # (the InvoicePayment lookup was unavailable) is matched here so
+            # the two events still produce one row.
+            row = self._recent_invoice_row_without_pi(user, amount, payment_intent.get('currency'))
+            if row is not None:
+                invoice_id = row.stripe_invoice_id
 
         self._upsert_payment_record(
             user=user,
-            payment_intent_id=payment_intent.get('id'),
-            invoice_id=payment_intent_invoice_id(payment_intent),
-            amount=payment_intent.get('amount_received') or payment_intent.get('amount'),
+            payment_intent_id=pi_id,
+            invoice_id=invoice_id,
+            amount=amount,
             currency=payment_intent.get('currency'),
             status='succeeded',
             description=payment_intent.get('description'),
@@ -1030,7 +1559,7 @@ class WebhookManager:
         else:
             self._upsert_payment_record(
                 user=user,
-                payment_intent_id=self._invoice_pi_for_dedupe(invoice),
+                payment_intent_id=self._invoice_pi_for_dedupe(invoice, user),
                 invoice_id=invoice.get('id'),
                 amount=invoice.get('amount_due'),
                 currency=invoice.get('currency'),
@@ -1043,3 +1572,58 @@ class WebhookManager:
             self.db.session.commit()
         logger.warning(f"Invoice {invoice.get('id')} payment failed (kind={kind})")
         return user
+
+    def _handle_invoice_notice(self, invoice: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        """invoice.payment_action_required: no state change (Stripe emails the
+        customer when configured); the user goes to callbacks."""
+        return self._resolve_payment_user(invoice)
+
+    # ------------------------------------------------------------------
+    # Refunds, disputes, fraud warnings
+    # ------------------------------------------------------------------
+
+    def _payment_row_for_charge(self, obj: Dict[str, Any]):
+        pi_id = object_id(obj.get('payment_intent'))
+        return self._find_payment(payment_intent_id=pi_id) if pi_id else None
+
+    def _charge_user(self, obj: Dict[str, Any], row) -> Optional[Any]:
+        return self._user_for_payment_row(row) or self._resolve_payment_user(obj)
+
+    def _handle_charge_refunded(self, charge: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        """charge.refunded: mark the Payment 'refunded' (full) or
+        'partially_refunded'. Access is only taken back with
+        PAYMENTSVC_REVOKE_ACCESS_ON_REFUND, and only for a full refund of a
+        one-time grant this package made."""
+        row = self._payment_row_for_charge(charge)
+        user = self._charge_user(charge, row)
+        amount = charge.get('amount') or 0
+        refunded = charge.get('amount_refunded') or 0
+        full = bool(charge.get('refunded')) or (amount and refunded >= amount)
+        if row is not None:
+            row.status = 'refunded' if full else 'partially_refunded'
+            if full and self.config.get('PAYMENTSVC_REVOKE_ACCESS_ON_REFUND'):
+                self._revoke_grant(user, row, 'refund')
+        else:
+            logger.info(f"charge.refunded {charge.get('id')}: no Payment row for it")
+        if commit:
+            self.db.session.commit()
+        return user
+
+    def _handle_dispute_created(self, dispute: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        """charge.dispute.created: mark the Payment 'disputed'. Access is only
+        taken back with PAYMENTSVC_REVOKE_ACCESS_ON_DISPUTE (one-time grants)."""
+        row = self._payment_row_for_charge(dispute)
+        user = self._charge_user(dispute, row)
+        if row is not None:
+            row.status = 'disputed'
+            if self.config.get('PAYMENTSVC_REVOKE_ACCESS_ON_DISPUTE'):
+                self._revoke_grant(user, row, 'dispute')
+        if commit:
+            self.db.session.commit()
+        logger.warning(f"Dispute {dispute.get('id')} opened (payment_intent={dispute.get('payment_intent')!r})")
+        return user
+
+    def _handle_charge_notice(self, obj: Dict[str, Any], commit: bool = False) -> Optional[Any]:
+        """radar.early_fraud_warning.created: resolve the user for callbacks."""
+        return self._charge_user(obj, self._payment_row_for_charge(obj))
+

@@ -253,3 +253,101 @@ class PlanManager:
                     return name
         return None
 
+    def interval_for_price_id(self, price_id: str) -> Optional[str]:
+        """``'month'`` / ``'year'`` for a recurring price from the plan config.
+
+        Returns None for unknown prices and for one-time (``mode='payment'``)
+        plans.
+        """
+        if not price_id:
+            return None
+        for plan in self.plans.values():
+            if self.is_one_time(plan):
+                continue
+            for interval, keys in self.PRICE_KEYS.items():
+                if any(plan.get(key) == price_id for key in keys):
+                    return interval
+        return None
+
+    # ------------------------------------------------------------------
+    # One-time products (0.3.0)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def is_one_time(plan) -> bool:
+        """True for a plan config entry with ``mode: 'payment'``."""
+        return isinstance(plan, dict) and plan.get('mode') == 'payment'
+
+    def is_one_time_plan(self, plan_name: str) -> bool:
+        return self.is_one_time(self.get_plan(plan_name))
+
+    def access_days(self, plan_name: str) -> Optional[int]:
+        """``access_days`` of a one-time plan, or None when it grants no period."""
+        plan = self.get_plan(plan_name)
+        if not self.is_one_time(plan):
+            return None
+        raw = plan.get('access_days')
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            days = int(raw)
+        except (TypeError, ValueError):
+            logger.warning(f"Ignoring non-integer access_days={raw!r} on plan '{plan_name}'")
+            return None
+        return days if days > 0 else None
+
+    def granted_plan(self, plan_name: str) -> Optional[str]:
+        """Plan name a one-time purchase grants (``grants_plan`` or its own id)."""
+        plan = self.get_plan(plan_name)
+        if not plan:
+            return None
+        return plan.get('grants_plan') or plan_name
+
+    def billing_intervals(self, plan_name: str) -> List[str]:
+        """Recurring intervals this plan can be bought with."""
+        plan = self.get_plan(plan_name)
+        if not plan or self.is_one_time(plan):
+            return []
+        return [interval for interval in ('month', 'year') if self.get_price_id(plan_name, interval)]
+
+    #: Plan config keys that are safe to show to anyone.
+    PUBLIC_FIELDS = (
+        'name', 'display_name', 'description', 'features', 'limits',
+        'price', 'amount', 'currency', 'interval',
+        'price_yearly', 'amount_yearly', 'yearly_price',
+        'access_days', 'grants_plan', 'popular', 'highlight', 'badge', 'metadata',
+    )
+
+    def public_plan(self, plan_name: str, extra_fields=(), expose_price_ids: bool = False) -> Dict[str, Any]:
+        """Client-safe view of one plan (no price ids unless asked for)."""
+        plan = self.get_plan(plan_name) or {}
+        view: Dict[str, Any] = {'id': plan.get('id') or plan_name}
+        for key in (*self.PUBLIC_FIELDS, *(extra_fields or ())):
+            if key in plan:
+                view[key] = plan[key]
+        if 'price' not in view and 'amount' in view:
+            view['price'] = view['amount']
+        if 'amount' not in view and 'price' in view:
+            view['amount'] = view['price']
+        intervals = self.billing_intervals(plan_name)
+        if self.is_one_time(plan):
+            mode = 'payment'
+        elif intervals:
+            mode = 'subscription'
+        else:
+            mode = 'free'
+        view['mode'] = mode
+        view['billing_intervals'] = intervals
+        view['trial_days'] = self.get_trial_days(plan_name) if mode == 'subscription' else 0
+        if mode == 'subscription' and 'interval' not in view:
+            view['interval'] = intervals[0]
+        if expose_price_ids:
+            for keys in self.PRICE_KEYS.values():
+                for key in keys:
+                    if plan.get(key):
+                        view[key] = plan[key]
+        return view
+
+    def public_plans(self, extra_fields=(), expose_price_ids: bool = False) -> Dict[str, Dict[str, Any]]:
+        return {name: self.public_plan(name, extra_fields, expose_price_ids) for name in self.plans}
+
