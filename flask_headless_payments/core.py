@@ -39,6 +39,8 @@ class PaymentSvc:
         blueprint_name: str = 'paymentsvc',
         url_prefix: Optional[str] = None,
         webhook_secret: Optional[str] = None,
+        trial_days_resolver=None,
+        checkout_guard=None,
         **kwargs
     ):
         """
@@ -51,13 +53,19 @@ class PaymentSvc:
             payment_model: Custom Payment model (optional)
             webhook_event_model: Custom WebhookEvent model (optional)
             usage_record_model: Custom UsageRecord model (optional)
-            subscription_event_model: Custom SubscriptionEvent model (optional) —
+            subscription_event_model: Custom SubscriptionEvent model (optional):
                 append-only subscription history ledger, populated automatically
                 from customer.subscription.created/updated/deleted webhooks
             plans: Plan configuration dictionary
             blueprint_name: Unique name for the blueprint (default: 'paymentsvc')
             url_prefix: URL prefix for routes (default: from config or '/api/payments')
             webhook_secret: Stripe webhook secret for this instance (for monorepo support)
+            trial_days_resolver: optional fn(user, plan_name, billing_interval,
+                default_days) -> int deciding the trial length for /checkout
+                (0 or None means no trial). The client can never raise it.
+            checkout_guard: optional fn(user, plan_name, billing_interval)
+                returning None to continue or (body, status) to reject a
+                /checkout or /upgrade request (for example blocked accounts).
             **kwargs: Additional configuration options
         """
         self.app = None
@@ -78,6 +86,8 @@ class PaymentSvc:
         self.blueprint_name = blueprint_name
         self.url_prefix = url_prefix
         self.webhook_secret = webhook_secret
+        self.trial_days_resolver = trial_days_resolver
+        self.checkout_guard = checkout_guard
         
         # Managers
         self.subscription_manager = None
@@ -118,7 +128,12 @@ class PaymentSvc:
             self.blueprint_name = kwargs['blueprint_name']
         if 'webhook_secret' in kwargs and not self.webhook_secret:
             self.webhook_secret = kwargs['webhook_secret']
-        
+        if kwargs.get('trial_days_resolver') is not None:
+            self.trial_days_resolver = kwargs['trial_days_resolver']
+        if kwargs.get('checkout_guard') is not None:
+            self.checkout_guard = kwargs['checkout_guard']
+        self.url_prefix = self.url_prefix or app.config.get('PAYMENTSVC_URL_PREFIX', '/api/payments')
+
         # Initialize database
         self._init_database(app)
         
@@ -136,7 +151,7 @@ class PaymentSvc:
 
         # Register Stripe-aware error handlers (card declined -> 402,
         # rate limit -> 429, auth/config error -> 500 critical-logged,
-        # etc.) — defined in errors.py but never wired in before this;
+        # etc.), defined in errors.py but never wired in before this;
         # any stripe.error escaping a route's own try/except fell through
         # to Flask's default HTML error page instead of a clean JSON
         # response. Confirmed no pre-existing app-wide error handlers to
@@ -188,7 +203,7 @@ class PaymentSvc:
         
         # Create default models for any slot the caller hasn't already
         # overridden. Must be skip_X=True keyed off whether X_model was
-        # actually passed in — NOT a "does a table named paymentsvc_X
+        # actually passed in, NOT a "does a table named paymentsvc_X
         # already exist" guess (see create_default_models' own docstring):
         # every real app's custom models use their own table names
         # (pdfcourt's are bare 'customers', 'payments', ...), never
@@ -197,20 +212,20 @@ class PaymentSvc:
         # on every single start regardless.
         # Customer is additionally skipped whenever user_model already
         # carries its own stripe_customer_id (SubscriptionMixin puts one
-        # there) — every real consumer of this package uses that mixin,
+        # there). Every real consumer of this package uses that mixin,
         # and subscription_manager.py's get_or_create_customer/
         # recreate_stale_customer now read and write that field directly
         # in preference to a separate Customer row when it's present. A
         # dedicated Customer table only earns its keep for apps whose
         # user model does NOT carry stripe_customer_id itself (e.g. a
         # billing model where one Stripe customer maps to multiple
-        # internal users) — confirmed via a real audit that pdfcourt's
+        # internal users). Confirmed via a real audit that pdfcourt's
         # own Customer usage was otherwise 100% redundant with the field
         # already on its User model: every webhook handler resolves the
         # customer_id -> user mapping via user_model.query.filter_by(
         # stripe_customer_id=...), never via Customer at all, and 8 of
         # Customer's 12 columns (payment method, address, tax) were never
-        # read or written anywhere — Stripe's own hosted Customer Portal
+        # read or written anywhere; Stripe's own hosted Customer Portal
         # is what actually manages that data.
         from flask_headless_payments.models import create_default_models
         (default_customer, default_payment, default_webhook_event,
@@ -386,24 +401,46 @@ class PaymentSvc:
             webhook_event_model=self.webhook_event_model,
             subscription_manager=self.subscription_manager,
             payment_model=self.payment_model,
-            subscription_event_model=self.subscription_event_model
+            subscription_event_model=self.subscription_event_model,
+            plan_manager=self.plan_manager,
+            config=app.config,
         )
-        
+
         logger.info("Payment managers initialized")
     
     def _init_cors(self, app):
         """Initialize CORS."""
         from flask_cors import CORS
-        
-        cors_origins = app.config.get('PAYMENTSVC_CORS_ORIGINS', ['*'])
-        
+
+        cors_origins = app.config.get('PAYMENTSVC_CORS_ORIGINS')
+        if not cors_origins or cors_origins == ['*']:
+            # Prefer the auth package's explicit allowlist when the payments
+            # one was left at its wildcard default.
+            auth_origins = app.config.get('AUTHSVC_CORS_ORIGINS')
+            if auth_origins and auth_origins not in ('*', ['*']):
+                cors_origins = auth_origins
+        cors_origins = cors_origins or ['*']
         if isinstance(cors_origins, str):
-            cors_origins = cors_origins.split(',')
-        
+            cors_origins = [o.strip() for o in cors_origins.split(',') if o.strip()]
+
+        # A wildcard origin combined with credentials makes flask-cors echo
+        # back ANY Origin with Allow-Credentials, letting any website read
+        # cookie-authenticated responses. Wildcard stays usable for bearer
+        # token apps, but without credentials.
+        wildcard = '*' in cors_origins
+        if wildcard:
+            logger.warning(
+                "PAYMENTSVC_CORS_ORIGINS is '*': payments CORS will not allow credentials. "
+                "Set explicit origins if the frontend uses cookie auth."
+            )
+
+        # Scope to this blueprint's routes. Registering on the whole app
+        # used to override the host app's own CORS policy for every route.
+        resource = f"{self.url_prefix.rstrip('/')}/*"
         CORS(
             app,
-            origins=cors_origins,
-            supports_credentials=True,
+            resources={resource: {'origins': cors_origins}},
+            supports_credentials=not wildcard,
             # X-Request-ID: consuming apps' own frontends now send this on
             # every request (see e.g. pdfwiz's apiClient.ts) so their
             # backend's request-id-correlated logging picks it up here too,
@@ -423,7 +460,7 @@ class PaymentSvc:
         
         # Use provided url_prefix or fall back to config or default
         url_prefix = self.url_prefix or app.config.get('PAYMENTSVC_URL_PREFIX', '/api/payments')
-        
+
         # Create payment blueprint with unique name and instance-level webhook secret
         payment_bp = create_payment_blueprint(
             user_model=self.user_model,
@@ -436,7 +473,9 @@ class PaymentSvc:
             plan_manager=self.plan_manager,
             config=app.config,
             blueprint_name=self.blueprint_name,  # Pass unique blueprint name
-            webhook_secret=self.webhook_secret  # Pass instance-level webhook secret
+            webhook_secret=self.webhook_secret,  # Pass instance-level webhook secret
+            trial_days_resolver=self.trial_days_resolver,
+            checkout_guard=self.checkout_guard,
         )
         
         app.register_blueprint(payment_bp, url_prefix=url_prefix)
@@ -447,10 +486,15 @@ class PaymentSvc:
         """Register Stripe-aware error handlers (see errors.py).
 
         Passes user_model so the handlers can roll back the session on a
-        DB exception — without it, a dropped connection reaching one of
+        DB exception. Without it, a dropped connection reaching one of
         these handlers poisons the session for every subsequent request
         until the process restarts (confirmed live, 2026-09-17)."""
         from flask_headless_payments.errors import register_error_handlers
+        if not app.config.get('PAYMENTSVC_REGISTER_ERROR_HANDLERS', True):
+            # These handlers are app-wide (including a catch-all Exception
+            # handler), so an app with its own error handling can opt out.
+            logger.info("PAYMENTSVC_REGISTER_ERROR_HANDLERS=False: not registering payment error handlers")
+            return
         register_error_handlers(app, db_model=self.user_model)
 
     def register_webhook_handler(self, event_type: str, handler):

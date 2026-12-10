@@ -1,52 +1,70 @@
-#!/bin/bash
-# Publish flask-headless-payments to PyPI
-# Usage: export PYPI_TOKEN="your-token-here" && ./publish_payments.sh
+#!/usr/bin/env bash
+# Publish flask-headless-payments to PyPI using an API token. Nothing is committed or pushed.
+#
+#   PYPI_TOKEN=pypi-xxx ./publish_payments.sh              publish the version in flask_headless_payments/__version__.py
+#   PYPI_TOKEN=pypi-xxx BUMP=patch ./publish_payments.sh   bump first (patch|minor|major)
+#   DRY_RUN=1 ./publish_payments.sh                        test, build and `twine check` only
+#
+# The token is passed to twine through the environment (TWINE_PASSWORD), never
+# on the command line where `ps` would show it. Builds and tests run in a
+# throwaway virtualenv outside the repo, so nothing heavy lands in the synced tree.
+set -euo pipefail
+cd "$(dirname "$0")"
 
-set -e
+DIST=flask-headless-payments
+VERSION_FILE=flask_headless_payments/__version__.py
+PYTHON=${PYTHON:-python3}
 
-if [ -z "$PYPI_TOKEN" ]; then
-    echo "❌ Error: PYPI_TOKEN environment variable not set"
-    echo "Usage: export PYPI_TOKEN=\"your-token-here\" && ./publish_payments.sh"
-    exit 1
+if [ -z "${DRY_RUN:-}" ] && [ -z "${PYPI_TOKEN:-}" ]; then
+  echo "Error: PYPI_TOKEN is not set. Usage: PYPI_TOKEN=... ./publish_payments.sh" >&2
+  exit 1
 fi
 
-echo "🚀 Publishing flask-headless-payments to PyPI..."
-echo ""
+read_version() { sed -nE 's/^__version__ = "([^"]+)".*/\1/p' "$VERSION_FILE"; }
 
-# Get version from __version__.py
-VERSION=$(python -c "import re; content = open('flask_headless_payments/__version__.py').read(); match = re.search(r\"__version__\s*=\s*['\\\"]([^'\\\"]+)['\\\"]\", content); print(match.group(1) if match else '0.0.0')")
-echo "📦 Version: $VERSION"
-echo ""
+if [ -n "${BUMP:-}" ]; then
+  "$PYTHON" - "$VERSION_FILE" "$BUMP" <<'PY'
+import re, sys
+path, part = sys.argv[1], sys.argv[2]
+src = open(path).read()
+major, minor, patch = map(int, re.search(r'__version__ = "(\d+)\.(\d+)\.(\d+)"', src).groups())
+if part == 'major': major, minor, patch = major + 1, 0, 0
+elif part == 'minor': minor, patch = minor + 1, 0
+elif part == 'patch': patch += 1
+else: sys.exit("BUMP must be patch, minor or major")
+open(path, 'w').write(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{major}.{minor}.{patch}"', src, count=1))
+PY
+fi
+VERSION=$(read_version)
+[ -n "$VERSION" ] || { echo "Error: could not read version from $VERSION_FILE" >&2; exit 1; }
+echo "Publishing ${DIST}==${VERSION}"
 
-# Clean previous builds
-echo "🧹 Cleaning old builds..."
-rm -rf dist/ build/ *.egg-info flask_headless_payments.egg-info
-echo ""
+status=$(curl -s -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/${DIST}/${VERSION}/json" || true)
+if [ "$status" = "200" ]; then
+  echo "Error: ${DIST} ${VERSION} is already on PyPI. Bump the version (or use BUMP=patch)." >&2
+  exit 1
+fi
 
-# Update pyproject.toml version
-echo "📝 Updating pyproject.toml version..."
-python -c "
-import re
-with open('pyproject.toml', 'r') as f:
-    content = f.read()
-content = re.sub(r'^version = \"[^\"]+\"', f'version = \"${VERSION}\"', content, flags=re.MULTILINE)
-with open('pyproject.toml', 'w') as f:
-    f.write(content)
-"
-echo ""
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/${DIST}-publish.XXXXXX")
+trap 'rm -rf "$WORK" ./build ./*.egg-info' EXIT
+"$PYTHON" -m venv "$WORK/venv"
+VPY="$WORK/venv/bin/python"
+"$VPY" -m pip install -q --upgrade pip build twine
+"$VPY" -m pip install -q -e ".[dev]" pytest
 
-# Build the package
-echo "🔨 Building package..."
-python -m build
-echo ""
+echo "Running tests..."
+"$VPY" -m pytest -q -p no:cacheprovider
 
-# Upload to PyPI
-echo "📤 Uploading to PyPI..."
-python -m twine upload --username __token__ --password "${PYPI_TOKEN}" dist/*
-echo ""
+echo "Building..."
+rm -rf dist build ./*.egg-info
+"$VPY" -m build --outdir "$WORK/dist" >/dev/null
+"$VPY" -m twine check "$WORK/dist"/*
+ls -1 "$WORK/dist"
 
-echo "✅ Successfully published flask-headless-payments v${VERSION}!"
-echo "🔗 View at: https://pypi.org/project/flask-headless-payments/${VERSION}/"
+if [ -n "${DRY_RUN:-}" ]; then
+  echo "DRY_RUN set: not uploading."
+  exit 0
+fi
 
-
-
+TWINE_USERNAME=__token__ TWINE_PASSWORD="$PYPI_TOKEN" "$VPY" -m twine upload --non-interactive "$WORK/dist"/*
+echo "Published ${DIST} ${VERSION}: https://pypi.org/project/${DIST}/${VERSION}/"

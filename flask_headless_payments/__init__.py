@@ -62,6 +62,20 @@ from .extensibility import (
     PluginManager
 )
 
+# Stripe payload helpers (classic and flexible billing shapes)
+from .stripe_compat import (
+    invoice_kind,
+    is_subscription_invoice,
+    is_non_subscription_invoice,
+    invoice_subscription_id,
+    invoice_payment_intent_id,
+    invoice_period_end,
+    payment_intent_invoice_id,
+    subscription_period,
+    subscription_cancel_schedule,
+    normalize_event_object,
+)
+
 # Export db for convenience
 from .extensions import db
 
@@ -82,6 +96,16 @@ __all__ = [
     'HookManager',
     'EventManager',
     'PluginManager',
+    'invoice_kind',
+    'is_subscription_invoice',
+    'is_non_subscription_invoice',
+    'invoice_subscription_id',
+    'invoice_payment_intent_id',
+    'invoice_period_end',
+    'payment_intent_invoice_id',
+    'subscription_period',
+    'subscription_cancel_schedule',
+    'normalize_event_object',
     '__version__',
 ]
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "flask-headless-payments"
-version = "0.2.31"
+dynamic = ["version"]
 description = "Modern, headless payment integration for Flask APIs. Stripe subscriptions + webhooks + plan management in one line."
 readme = "README.md"
 authors = [
@@ -49,7 +49,7 @@ dependencies = [
 [project.optional-dependencies]
 # init_migrations() (migrations/__init__.py) is an opt-in helper for apps
 # that want Alembic-managed schema for this library's tables instead of
-# the default db.create_all() — not imported by the package's own
+# the default db.create_all(). It is not imported by the package's own
 # __init__.py, so it must be requested explicitly:
 # pip install flask-headless-payments[migrations]
 migrations = [
@@ -67,6 +67,14 @@ Homepage = "https://github.com/Dhruvagnihotri/flask-headless-payments"
 Repository = "https://github.com/Dhruvagnihotri/flask-headless-payments"
 Issues = "https://github.com/Dhruvagnihotri/flask-headless-payments/issues"
 Documentation = "https://github.com/Dhruvagnihotri/flask-headless-payments#readme"
+
+[tool.setuptools.dynamic]
+# Single source of truth: flask_headless_payments/__version__.py
+version = { attr = "flask_headless_payments.__version__.__version__" }
+
+[tool.pytest.ini_options]
+# test_app.py is a runnable demo server, not a test module.
+testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
 where = ["."]

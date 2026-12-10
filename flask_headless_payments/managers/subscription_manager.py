@@ -4,7 +4,7 @@ flask_headless_payments.managers.subscription_manager
 
 Production-grade subscription manager with full extensibility
 (hooks, events, retry/circuit-breaker, idempotency). The only
-subscription manager in the package — see managers/__init__.py.
+subscription manager in the package (see managers/__init__.py).
 """
 
 import stripe
@@ -20,7 +20,7 @@ def _from_stripe_ts(ts):
 
     Stripe always sends timestamps in UTC. `datetime.fromtimestamp(ts)`
     (no tz) returns local time, which silently drifts when the server
-    runs in a non-UTC timezone — period boundaries flip a day, trial_end
+    runs in a non-UTC timezone: period boundaries flip a day, trial_end
     appears in the past, etc. We convert via UTC and then strip tzinfo
     to keep the column type compatible with existing naive-DateTime
     schemas (the value itself is now UTC).
@@ -30,6 +30,7 @@ def _from_stripe_ts(ts):
     return datetime.fromtimestamp(ts, tz=timezone.utc).replace(tzinfo=None)
 
 from flask_headless_payments.utils.retry import retry_with_backoff, with_circuit_breaker
+from flask_headless_payments.stripe_compat import normalize_subscription
 from flask_headless_payments.utils.monitoring import track_operation
 from flask_headless_payments.extensibility import get_hook_manager, get_event_manager
 
@@ -38,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 def _json_safe(obj):
     """Recursively replace any Decimal in a (possibly nested) dict/list
-    with str — see webhook_manager._json_safe for the full "Object of
+    with str. See webhook_manager._json_safe for the full "Object of
     type Decimal is not JSON serializable" story (same stripe-python
     version drift, confirmed in production 2026-09-06)."""
     from decimal import Decimal
@@ -59,7 +60,7 @@ def _as_plain_dict(obj):
     routes/payments.py and webhook_manager.py both do) or an
     already-converted dict. Newer stripe-python releases dropped
     StripeObject's dict-compatible `.get()` (confirmed in production
-    2026-09-06 — every subscription sync crashed with "'get' is a dict
+    2026-09-06: every subscription sync crashed with "'get' is a dict
     method, but a Subscription is not a dict"), so this must run before
     any `.get()` call below. `.to_dict()` recursively converts nested
     StripeObjects/ListObjects too; _json_safe then handles the Decimal
@@ -151,8 +152,8 @@ class SubscriptionManager:
                     return cached_result.get('customer_id')
 
             # Prefer user_model.stripe_customer_id (SubscriptionMixin) over
-            # a separate Customer row when the field is present — see
-            # core.py's skip_customer logic for why. `user` gets reused
+            # a separate Customer row when the field is present (see
+            # core.py's skip_customer logic for why). `user` gets reused
             # below when creating a new customer, so this isn't wasted
             # even on the cold path.
             user = self.user_model.query.get(user_id)
@@ -246,7 +247,7 @@ class SubscriptionManager:
                 # and we'll bind it to our DB on the second attempt.
                 # No manual cleanup required as long as the caller retries.
                 logger.warning(
-                    f"Stripe customer {stripe_customer.id} created but DB save failed — "
+                    f"Stripe customer {stripe_customer.id} created but DB save failed; "
                     f"will be re-bound on next retry via idempotency key"
                 )
                 raise
@@ -273,7 +274,7 @@ class SubscriptionManager:
 
         This happens whenever STRIPE_SECRET_KEY switches to a different
         Stripe account than the one a customer_id was originally created
-        under — get_or_create_customer's DB-first lookup (above) has no
+        under. get_or_create_customer's DB-first lookup (above) has no
         way to know the stored id is now foreign to the active account
         until Stripe rejects it downstream. Confirmed in production
         2026-09-06: switching pdfcourt from a retired Stripe account to a
@@ -282,7 +283,7 @@ class SubscriptionManager:
         that looked like a real bug until traced to this cause.
 
         Unlike get_or_create_customer, this always calls the Stripe API
-        (no idempotency_key dedup) — it should only run after Stripe
+        (no idempotency_key dedup); it should only run after Stripe
         has already told us the existing id is invalid, so there's
         nothing valid to replay.
         """
@@ -307,7 +308,11 @@ class SubscriptionManager:
                     name=name,
                 )
                 self.db.session.add(customer)
-        self.db.session.commit()
+        try:
+            self.db.session.commit()
+        except Exception:
+            self.db.session.rollback()
+            raise
         logger.warning(
             f"Recreated stale Stripe customer for user {user_id}: {stripe_customer.id}"
         )
@@ -423,18 +428,21 @@ class SubscriptionManager:
         Raises:
             SQLAlchemyError: If database operation fails
         """
-        subscription_data = _as_plain_dict(subscription_data)
+        # normalize_subscription backfills current_period_* from items[] and
+        # folds flexible billing's cancel_at into cancel_at_period_end, so
+        # this one write path is correct for both Stripe API shapes.
+        subscription_data = normalize_subscription(subscription_data)
         try:
             user = self.user_model.query.get(user_id)
             if not user:
                 logger.error(f"User {user_id} not found")
                 return
-            
+
             # Update subscription fields
             user.stripe_subscription_id = subscription_data.get('id')
             user.plan_status = subscription_data.get('status')
-            user.cancel_at_period_end = subscription_data.get('cancel_at_period_end', False)
-            
+            user.cancel_at_period_end = bool(subscription_data.get('cancel_at_period_end', False))
+
             # Update period dates (Stripe sends UTC seconds; convert via UTC
             # so non-UTC servers don't drift the boundary).
             if subscription_data.get('current_period_start'):
@@ -447,15 +455,20 @@ class SubscriptionManager:
                 user.trial_start = _from_stripe_ts(subscription_data['trial_start'])
             if subscription_data.get('trial_end'):
                 user.trial_end = _from_stripe_ts(subscription_data['trial_end'])
-            
-            # Extract plan name from Stripe price metadata (if set)
-            # Only overwrite if the metadata actually contains a non-empty plan_name
-            if subscription_data.get('items') and subscription_data['items'].get('data'):
-                first_item = subscription_data['items']['data'][0]
-                price_meta = (first_item.get('price') or {}).get('metadata') or {}
-                meta_plan = price_meta.get('plan_name')
+
+            # Extract plan name from Stripe price metadata (if set).
+            # Only overwrite if the metadata actually contains a non-empty
+            # plan_name. Check every item, not just the first, so an add-on
+            # item listed first does not hide the base plan.
+            items = ((subscription_data.get('items') or {}).get('data')) or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                price_meta = (item.get('price') or {}).get('metadata') or {}
+                meta_plan = price_meta.get('plan_name') if isinstance(price_meta, dict) else None
                 if meta_plan:
                     user.plan_name = meta_plan
+                    break
             
             # Only commit if requested (allows batching in webhook handler)
             if commit:
@@ -591,14 +604,23 @@ class SubscriptionManager:
                 new_price_id=new_price_id
             )
             
-            # Get current subscription
-            subscription = stripe.Subscription.retrieve(subscription_id)
-            
-            # Update the subscription item
+            # Get current subscription. Read it as a plain dict: on
+            # stripe-python 12+ `subscription['items']` style access on a
+            # StripeObject is unreliable, and attribute access `.items`
+            # collides with the dict method of the same name.
+            subscription = _as_plain_dict(stripe.Subscription.retrieve(subscription_id))
+            items = ((subscription.get('items') or {}).get('data')) or []
+            if not items:
+                raise ValueError(f"Subscription {subscription_id} has no items to update")
+
+            # Plans are single-item subscriptions; swap the price on the
+            # first item (the historical behavior).
+            target_item = items[0]
+
             stripe.Subscription.modify(
                 subscription_id,
                 items=[{
-                    'id': subscription['items']['data'][0].id,
+                    'id': target_item['id'],
                     'price': new_price_id,
                 }],
                 proration_behavior='always_invoice',

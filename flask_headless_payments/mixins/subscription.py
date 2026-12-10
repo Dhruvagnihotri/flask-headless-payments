@@ -12,6 +12,8 @@ from datetime import datetime
 from sqlalchemy import Column, String, DateTime, Boolean, JSON
 from sqlalchemy.orm import declared_attr
 
+from flask_headless_payments.stripe_compat import ACCESS_GRANTING_STATUSES
+
 
 class SubscriptionMixin:
     """
@@ -70,32 +72,96 @@ class SubscriptionMixin:
     def subscription_metadata(cls):
         return Column(JSON)
     
-    def is_subscribed(self):
-        """Check if user has an active subscription."""
-        if not self.plan_status:
+    # Access model (0.3.0)
+    # ------------------
+    # Before 0.3.0 ``is_subscribed()`` returned ``plan_status in
+    # ('active', 'trialing')``. That status is also what apps set for
+    # non-recurring grants (a one-time 24h pass, a promo trial with no card,
+    # an admin comp), so a pass holder looked exactly like a paying
+    # subscriber: pricing pages said "your current subscription" and
+    # ``/checkout/status`` said "Your pro subscription is active".
+    #
+    # The two questions are now separate:
+    #   has_active_access()  -> may this user use paid features right now?
+    #                           (the old is_subscribed meaning; used by the
+    #                           decorators and has_plan/has_any_plan)
+    #   is_subscribed()      -> does this user have a live recurring Stripe
+    #                           subscription? (stripe_subscription_id set and
+    #                           status active/trialing)
+    # access_type() names the combination for clients.
+
+    def has_active_access(self):
+        """True when the user's plan status currently grants access.
+
+        This is the pre-0.3.0 ``is_subscribed()`` behavior and stays the
+        basis for plan gating, so one-time and manual grants keep working.
+        """
+        if not self.plan_status or self.plan_status not in ACCESS_GRANTING_STATUSES:
             return False
-        return self.plan_status in ['active', 'trialing']
-    
+        # plan_status defaults to 'active' for every new user, so a status
+        # alone is not paid access: require a linked subscription or a
+        # non-free plan (a pass or manual grant).
+        if getattr(self, 'stripe_subscription_id', None):
+            return True
+        return (self.plan_name or 'free') != 'free'
+
+    def has_recurring_subscription(self):
+        """True when a live recurring Stripe subscription backs the access."""
+        return bool(getattr(self, 'stripe_subscription_id', None)) and self.has_active_access()
+
+    def is_subscribed(self):
+        """True only for a live recurring Stripe subscription (active or trialing).
+
+        One-time purchases, manual grants and card-less trials return False
+        here; use ``has_active_access()`` for "can use paid features".
+        """
+        return self.has_recurring_subscription()
+
+    def access_type(self):
+        """Describe the user's access for clients.
+
+        Returns one of:
+            ``'subscription'``   live recurring subscription (active)
+            ``'trial'``          trialing, with or without a Stripe subscription
+            ``'non_recurring'``  access without a recurring subscription
+                                 (one-time pass, admin grant)
+            ``'past_due'``       recurring subscription in dunning (no access)
+            ``'none'``           no paid access
+        """
+        status = self.plan_status
+        has_sub = bool(getattr(self, 'stripe_subscription_id', None))
+        if status == 'trialing':
+            return 'trial'
+        if status == 'active':
+            if has_sub:
+                return 'subscription'
+            if (self.plan_name or 'free') != 'free':
+                return 'non_recurring'
+            return 'none'
+        if status == 'past_due' and has_sub:
+            return 'past_due'
+        return 'none'
+
     def is_on_trial(self):
         """Check if user is on trial."""
         if not self.trial_end:
             return False
         return datetime.utcnow() < self.trial_end and self.plan_status == 'trialing'
-    
+
     def has_plan(self, plan_name):
-        """Check if user has a specific plan."""
-        if not self.is_subscribed():
+        """Check if user currently has access on a specific plan."""
+        if not self.has_active_access():
             return False
         return self.plan_name == plan_name
-    
+
     def has_any_plan(self, plan_names):
-        """Check if user has any of the specified plans."""
-        if not self.is_subscribed():
+        """Check if user currently has access on any of the specified plans."""
+        if not self.has_active_access():
             return False
         return self.plan_name in plan_names
-    
+
     def subscription_active(self):
-        """Check if subscription is currently active (not expired)."""
+        """True when a recurring subscription is live and inside its paid period."""
         if not self.is_subscribed():
             return False
         if not self.current_period_end:
@@ -122,6 +188,9 @@ class SubscriptionMixin:
             'trial_start': self.trial_start.isoformat() if self.trial_start else None,
             'trial_end': self.trial_end.isoformat() if self.trial_end else None,
             'is_subscribed': self.is_subscribed(),
+            'has_recurring_subscription': self.has_recurring_subscription(),
+            'has_active_access': self.has_active_access(),
+            'access_type': self.access_type(),
             'is_on_trial': self.is_on_trial(),
             'days_until_renewal': self.days_until_renewal(),
         }

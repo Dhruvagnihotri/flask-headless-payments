@@ -164,19 +164,62 @@ app.config['PAYMENTSVC_SUCCESS_URL'] = 'http://localhost:3000/success'
 app.config['PAYMENTSVC_CANCEL_URL'] = 'http://localhost:3000/cancel'
 app.config['PAYMENTSVC_RETURN_URL'] = 'http://localhost:3000/account'
 
-# Default trial period (days)
+# Default trial period (days). A plan can override it with
+# plans['pro']['trial_days'] or plans['pro']['metadata']['trial_days'];
+# 0 means no trial. The client can never choose the trial length.
 app.config['PAYMENTSVC_DEFAULT_TRIAL_DAYS'] = 14
 
 # Default currency
 app.config['PAYMENTSVC_DEFAULT_CURRENCY'] = 'usd'
 
 # Feature flags
-app.config['PAYMENTSVC_ENABLE_TRIALS'] = True
 app.config['PAYMENTSVC_ENABLE_USAGE_TRACKING'] = True
 
-# CORS origins
+# CORS for the payment routes only (falls back to AUTHSVC_CORS_ORIGINS when
+# this is left at '*'). '*' is never combined with credentials.
 app.config['PAYMENTSVC_CORS_ORIGINS'] = ['http://localhost:3000']
+
+# Origins allowed for client-supplied success_url / cancel_url / return_url.
+# Empty (default) derives them from the URLs above, explicit CORS origins and
+# flask-headless-auth's redirect allowlists. Anything else falls back to the
+# configured default URL.
+app.config['PAYMENTSVC_ALLOWED_REDIRECT_ORIGINS'] = []
+
+# Reject /checkout with 409 when the user already has a live subscription.
+app.config['PAYMENTSVC_BLOCK_DUPLICATE_SUBSCRIPTIONS'] = True
+
+# Re-read each subscription from Stripe on customer.subscription.* webhooks
+# (one API call per event) so out-of-order delivery can never roll state back.
+app.config['PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS'] = False
+
+# Opt-in only: accept client trial_days, and only to SHORTEN the server trial.
+app.config['PAYMENTSVC_ALLOW_CLIENT_TRIAL_DAYS'] = False
+
+# Set False if your app registers its own app-wide error handlers.
+app.config['PAYMENTSVC_REGISTER_ERROR_HANDLERS'] = True
 ```
+
+### Checkout policy hooks
+
+```python
+def trial_days_resolver(user, plan_name, billing_interval, default_days):
+    # e.g. one trial per account, no trial on yearly plans
+    if billing_interval == 'year' or user.trial_start:
+        return 0
+    return default_days
+
+def checkout_guard(user, plan_name, billing_interval):
+    if (user.subscription_metadata or {}).get('payment_blocked'):
+        return {'error': 'PAYMENT_BLOCKED'}, 403
+    return None  # continue
+
+payments = PaymentSvc(app, plans=PLANS,
+                      trial_days_resolver=trial_days_resolver,
+                      checkout_guard=checkout_guard)
+```
+
+`POST /checkout` accepts `{"plan": "pro", "billing_interval": "month" | "year"}`.
+Yearly checkout uses the plan's `price_id_yearly` (or `stripe_price_id_yearly`).
 
 ## 💡 Frontend Integration
 
@@ -230,12 +273,30 @@ async function getSubscription() {
   // {
   //   plan_name: 'pro',
   //   plan_status: 'active',
-  //   is_subscribed: true,
+  //   is_subscribed: true,               // live recurring Stripe subscription
+  //   has_recurring_subscription: true,  // same, explicit name
+  //   has_active_access: true,           // plan grants access right now
+  //   access_type: 'subscription',       // 'subscription' | 'trial' | 'non_recurring' | 'past_due' | 'none'
   //   days_until_renewal: 25,
   //   ...
   // }
 }
 ```
+
+### Access model (0.3.0)
+
+`plan_status='active'` is also what apps set for non-recurring grants such as
+a one-time 24h pass or an admin comp, so "has access" and "is a subscriber"
+are different questions:
+
+| Method | Meaning |
+|---|---|
+| `has_active_access()` | Plan status grants access now (`active` or `trialing`). The pre-0.3.0 meaning of `is_subscribed()`. Used by `has_plan()`, `has_any_plan()` and the `@requires_plan` / `@requires_active_subscription` / `@requires_feature` decorators, so passes keep working. |
+| `is_subscribed()` / `has_recurring_subscription()` | A live recurring Stripe subscription backs the access (`stripe_subscription_id` set and status `active`/`trialing`). |
+| `access_type()` | `'subscription'`, `'trial'`, `'non_recurring'`, `'past_due'` or `'none'`. |
+
+`GET /checkout/status` returns `access_type` and `is_recurring`, and its
+`has_subscription` means a live recurring subscription.
 
 ## 🔌 Advanced: Custom Models
 
@@ -258,13 +319,48 @@ class User(db.Model, SubscriptionMixin):
     # - plan_name, plan_status
     # - current_period_start, current_period_end
     # - trial_start, trial_end
-    # - is_subscribed(), has_plan(), etc.
+    # - has_active_access(), is_subscribed(), access_type(), has_plan(), etc.
 
 # Initialize with custom model
 payments = PaymentSvc(app, user_model=User, plans={...})
 ```
 
 ## 🪝 Webhooks
+
+### Stripe API versions and one-time invoices
+
+Webhook payload shape follows the API version pinned on the webhook
+endpoint, so the package reads both classic and flexible billing
+(`2025-03-31+`) payloads: periods on `items.data[]`, portal cancellation via
+`cancel_at`, `invoice.parent.subscription_details`, `invoice.payments`, and
+`payment_intent.payment_details.order_reference`. Post-commit callbacks get
+the normalized object, with `payment_intent`, `subscription`,
+`current_period_*` and `cancel_at_period_end` filled in.
+
+One-time purchases that create an invoice (`billing_reason='manual'`, no
+subscription) are **not** treated as renewals: the invoice is attached to the
+existing one-time Payment row instead of adding a "Subscription invoice
+payment" row. For your own renewal logic, register with
+`subscription_invoices_only=True` or check the invoice yourself:
+
+```python
+from flask_headless_payments import is_non_subscription_invoice
+
+payments.webhook_manager.register_post_commit_callback(
+    'invoice.payment_succeeded', reset_monthly_quota,
+    subscription_invoices_only=True,
+)
+
+def on_invoice_failed(event_data, user_model, user):
+    if is_non_subscription_invoice(event_data):
+        return  # never start dunning for a one-time purchase
+```
+
+Out-of-order and foreign events are guarded: a deleted or non-live
+subscription that is not the user's current one never overwrites the current
+subscription, a subscription already recorded as canceled is not revived by a
+late `updated` event, and a customer is only linked from `metadata.user_id`
+when the subscription uses one of your configured prices.
 
 ### Setting Up Webhooks
 

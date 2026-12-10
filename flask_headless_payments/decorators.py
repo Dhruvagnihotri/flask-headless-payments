@@ -17,7 +17,7 @@ def _resolve_user(user_model, identity):
     """Resolve a User row from a JWT identity that may be a primary-key
     id OR an email string.
 
-    `query.get(identity)` assumes identity is the primary key — true for
+    `query.get(identity)` assumes identity is the primary key. That holds for
     some flask-jwt-extended setups, but this library is also used by apps
     (confirmed: pdfwhiz/pdfcourt) whose JWT identity is the user's email.
     query.get() on an email string either raises or silently returns None
@@ -27,9 +27,23 @@ def _resolve_user(user_model, identity):
     app using these decorators gets the right behavior automatically
     instead of rediscovering the same bug.
     """
+    if identity is None:
+        return None
     if isinstance(identity, str) and '@' in identity:
         return user_model.query.filter_by(email=identity).first()
     return user_model.query.get(identity)
+
+
+def _has_access(user) -> bool:
+    """Whether the user's plan currently grants paid access.
+
+    Uses ``has_active_access()`` (0.3.0+) so one-time passes and manual
+    grants keep passing plan gates after ``is_subscribed()`` was narrowed to
+    mean "has a recurring Stripe subscription". Falls back to
+    ``is_subscribed()`` for custom user models that only define that.
+    """
+    check = getattr(user, 'has_active_access', None) or getattr(user, 'is_subscribed', None)
+    return bool(check()) if callable(check) else False
 
 
 def requires_plan(*allowed_plans):
@@ -67,7 +81,7 @@ def requires_plan(*allowed_plans):
                 return jsonify({'error': 'User not found'}), 404
             
             # Check if user has subscription
-            if not hasattr(user, 'is_subscribed') or not user.is_subscribed():
+            if not _has_access(user):
                 return jsonify({
                     'error': 'Subscription required',
                     'message': 'This feature requires an active subscription',
@@ -121,7 +135,7 @@ def requires_active_subscription(fn):
             return jsonify({'error': 'User not found'}), 404
         
         # Check if user has active subscription
-        if not hasattr(user, 'is_subscribed') or not user.is_subscribed():
+        if not _has_access(user):
             return jsonify({
                 'error': 'Subscription required',
                 'message': 'This feature requires an active subscription'
@@ -168,7 +182,7 @@ def requires_feature(feature_name: str):
                 return jsonify({'error': 'User not found'}), 404
             
             # Check if user has subscription
-            if not hasattr(user, 'is_subscribed') or not user.is_subscribed():
+            if not _has_access(user):
                 return jsonify({
                     'error': 'Subscription required',
                     'message': f'Feature "{feature_name}" requires an active subscription'

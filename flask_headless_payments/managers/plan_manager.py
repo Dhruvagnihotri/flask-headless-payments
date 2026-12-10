@@ -61,8 +61,10 @@ class PlanManager:
         Returns:
             dict: Plan configuration or None
         """
+        if not isinstance(plan_name, str):
+            return None
         return self.plans.get(plan_name)
-    
+
     def get_all_plans(self) -> Dict[str, Dict[str, Any]]:
         """
         Get all plans.
@@ -82,8 +84,10 @@ class PlanManager:
         Returns:
             bool: True if plan exists
         """
-        return plan_name in self.plans
-    
+        # Guard non-string input from JSON bodies: a list is unhashable and
+        # would raise TypeError (a 500) instead of a clean "invalid plan".
+        return isinstance(plan_name, str) and plan_name in self.plans
+
     def get_plan_features(self, plan_name: str) -> List[str]:
         """
         Get features for a plan.
@@ -181,16 +185,71 @@ class PlanManager:
         """
         return self.compare_plans(from_plan, to_plan) > 0
     
-    def get_price_id(self, plan_name: str) -> Optional[str]:
+    #: Keys checked, in order, for each billing interval. ``price_id`` is the
+    #: documented key; ``stripe_price_id`` is a common alias in consumer configs.
+    PRICE_KEYS = {
+        'month': ('price_id', 'stripe_price_id', 'price_id_monthly', 'stripe_price_id_monthly'),
+        'year': ('price_id_yearly', 'stripe_price_id_yearly', 'yearly_price_id'),
+    }
+
+    def get_price_id(self, plan_name: str, interval: str = 'month') -> Optional[str]:
         """
-        Get Stripe price ID for a plan.
-        
+        Get the Stripe price ID for a plan and billing interval.
+
         Args:
             plan_name: Plan name
-            
+            interval: ``'month'`` (default, the historical behavior) or ``'year'``
+
         Returns:
             str: Stripe price ID or None
         """
-        plan = self.get_plan(plan_name)
-        return plan.get('price_id') if plan else None
+        plan = self.get_plan(plan_name) if isinstance(plan_name, str) else None
+        if not plan:
+            return None
+        for key in self.PRICE_KEYS.get(interval, ()):
+            value = plan.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    def get_trial_days(self, plan_name: str) -> Optional[int]:
+        """
+        Plan-level trial length, if the plan config declares one.
+
+        Reads ``plan['trial_days']`` or ``plan['metadata']['trial_days']``.
+        Returns None when the plan does not say (callers then fall back to
+        ``PAYMENTSVC_DEFAULT_TRIAL_DAYS``). ``0`` is a real answer: no trial.
+        """
+        plan = self.get_plan(plan_name) if isinstance(plan_name, str) else None
+        if not plan:
+            return None
+        for raw in (plan.get('trial_days'), (plan.get('metadata') or {}).get('trial_days')):
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                return max(0, int(raw))
+            except (TypeError, ValueError):
+                logger.warning(f"Ignoring non-integer trial_days={raw!r} on plan '{plan_name}'")
+        return None
+
+    def all_price_ids(self) -> set:
+        """Every Stripe price id configured on any plan, any interval."""
+        ids = set()
+        for plan in self.plans.values():
+            for keys in self.PRICE_KEYS.values():
+                for key in keys:
+                    value = plan.get(key)
+                    if isinstance(value, str) and value:
+                        ids.add(value)
+        return ids
+
+    def plan_for_price_id(self, price_id: str) -> Optional[str]:
+        """Name of the plan that owns a Stripe price id, or None."""
+        if not price_id:
+            return None
+        for name, plan in self.plans.items():
+            for keys in self.PRICE_KEYS.values():
+                if any(plan.get(key) == price_id for key in keys):
+                    return name
+        return None
 
