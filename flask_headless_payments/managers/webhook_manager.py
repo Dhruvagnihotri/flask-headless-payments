@@ -358,6 +358,7 @@ class WebhookManager:
         raw_object = self._raw_object(event)
         event_data = normalize_event_object(event_type, raw_object)
         self._local.duplicates = []
+        self._local.effective_event_data = None
         try:
             if self._is_foreign_object(event_data):
                 return True
@@ -367,9 +368,12 @@ class WebhookManager:
             self._safe_rollback()
             logger.exception(f"Failed to process synthetic {event_type} event: {e}")
             return False
+        finally:
+            callback_data = getattr(self._local, 'effective_event_data', None) or event_data
+            self._local.effective_event_data = None
         if not run_callbacks:
             return True
-        failures = self._run_post_commit_callbacks(event_type, event_data, affected_user)
+        failures = self._run_post_commit_callbacks(event_type, callback_data, affected_user)
         self._fire_duplicate_callbacks()
         return not (failures and self._retry_callbacks)
 
@@ -389,6 +393,7 @@ class WebhookManager:
         event_data = normalize_event_object(event_type, raw_object)
         affected_user = None
         self._local.duplicates = []
+        self._local.effective_event_data = None
 
         # Idempotency claim. SELECT ... FOR UPDATE on an existing row blocks
         # a concurrent redelivery of the same event until we finish.
@@ -446,6 +451,7 @@ class WebhookManager:
             self.db.session.commit()
 
         except IntegrityError as e:
+            self._local.effective_event_data = None
             self._safe_rollback()
             if self._already_processed(event_id):
                 logger.info(f"Event {event_id} ({event_type}) was processed concurrently by another worker")
@@ -455,6 +461,7 @@ class WebhookManager:
             return False
 
         except OperationalError:
+            self._local.effective_event_data = None
             # Let process_event() decide whether to retry.
             self._safe_rollback()
             raise
@@ -463,12 +470,15 @@ class WebhookManager:
             self._safe_rollback()
             logger.exception(f"Failed to process event {event_id}: {e}")
             self._log_webhook_error(event_id, event_type, raw_object, str(e))
+            self._local.effective_event_data = None
             return False
 
         logger.info(f"Successfully processed event {event_id} of type {event_type}")
+        callback_data = getattr(self._local, 'effective_event_data', None) or event_data
+        self._local.effective_event_data = None
         if not run_callbacks:
             return True
-        failures = self._run_post_commit_callbacks(event_type, event_data, affected_user)
+        failures = self._run_post_commit_callbacks(event_type, callback_data, affected_user)
         self._fire_duplicate_callbacks()
         return self._settle_callback_failures(event_id, affected_user, failures)
 
@@ -1099,6 +1109,7 @@ class WebhookManager:
         if not user:
             return None
         subscription = self._maybe_refetch_subscription(subscription)
+        self._local.effective_event_data = subscription
         # Pre-update state for post-commit callbacks, so they can detect
         # transitions (trial -> active, cancel scheduled or undone, plan
         # change). Underscore attributes are not persisted by SQLAlchemy.
@@ -1129,13 +1140,32 @@ class WebhookManager:
             self.db.session.commit()
         return None
 
+    @staticmethod
+    def _pop_pending_delete(user, deleted_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not hasattr(user, 'subscription_metadata'):
+            return None
+        meta = getattr(user, 'subscription_metadata', None)
+        if not isinstance(meta, dict):
+            return None
+        pending = meta.get('_paymentsvc_pending_delete')
+        if not isinstance(pending, dict) or (deleted_id and pending.get('sub_id') != deleted_id):
+            return None
+        updated = dict(meta)
+        updated.pop('_paymentsvc_pending_delete', None)
+        user.subscription_metadata = updated
+        return pending
+
     def _handle_subscription_deleted(self, subscription: Dict[str, Any], commit: bool = False) -> Optional[Any]:
         """
         Handle customer.subscription.deleted.
 
         When the deleted subscription is not the user's current one (the
         customer already moved to a new subscription), the user's state is
-        left alone and only the ledger records the cancellation.
+        left alone and only the ledger records the cancellation. If
+        POST /cancel (at_period_end=False) already cleared
+        stripe_subscription_id ahead of this webhook and the user has not moved
+        to a pass or new subscription, post-commit callbacks still receive the
+        resolved user and pre-cancel state.
         """
         subscription = normalize_subscription(subscription)
         user = self._resolve_subscription_user(subscription)
@@ -1150,11 +1180,9 @@ class WebhookManager:
         user._prev_plan_status = user.plan_status
         user._prev_plan_name = getattr(user, 'plan_name', None)
 
-        if deleted_id and current_id != deleted_id:
-            # Either the customer already moved to another subscription, or
-            # no subscription is linked at all (canceled immediately through
-            # /cancel, then maybe bought a one-time pass). Either way this
-            # deletion must not touch the user's current access.
+        if deleted_id and current_id and current_id != deleted_id:
+            # Customer already moved to another subscription; leave current state untouched.
+            self._pop_pending_delete(user, deleted_id)
             logger.info(
                 f"Subscription {deleted_id} deleted for user {user.id}, but the current "
                 f"subscription is {current_id!r}; leaving current state untouched"
@@ -1165,6 +1193,49 @@ class WebhookManager:
             )
             return None
 
+        if deleted_id and current_id is None:
+            pending = self._pop_pending_delete(user, deleted_id)
+            has_access_fn = getattr(user, 'has_active_access', None)
+            has_other_access = bool(has_access_fn()) if callable(has_access_fn) else False
+            if has_other_access:
+                # /cancel already cleared the subscription and the user bought a pass or grant.
+                logger.info(
+                    f"Subscription {deleted_id} deleted for user {user.id}, who currently "
+                    f"holds non-subscription access; leaving current state untouched"
+                )
+                self._record_subscription_event(
+                    user=user, event_type='canceled', stripe_subscription_id=deleted_id,
+                    plan_name=user.plan_name, plan_status='canceled', commit=commit,
+                )
+                return None
+
+            already_canceled = self._ledger_says_canceled(user, deleted_id)
+            if pending is not None or (
+                getattr(user, 'plan_status', None) in ('canceled', 'incomplete_expired')
+                and not already_canceled
+            ):
+                if pending is not None:
+                    if 'prev_plan_status' in pending:
+                        user._prev_plan_status = pending.get('prev_plan_status')
+                    if 'prev_plan_name' in pending:
+                        user._prev_plan_name = pending.get('prev_plan_name')
+                self._snapshot(user, 'canceled', deleted_id, commit=False)
+                user.stripe_subscription_id = None
+                if commit:
+                    self.db.session.commit()
+                return user
+
+            logger.info(
+                f"Subscription {deleted_id} deleted for user {user.id}, with no active "
+                f"local subscription; leaving current state untouched"
+            )
+            self._record_subscription_event(
+                user=user, event_type='canceled', stripe_subscription_id=deleted_id,
+                plan_name=user.plan_name, plan_status='canceled', commit=commit,
+            )
+            return None
+
+        self._pop_pending_delete(user, deleted_id)
         self.subscription_manager.update_user_subscription(user.id, subscription, commit=False)
         user.plan_status = 'canceled'
         self._snapshot(user, 'canceled', deleted_id, commit=False)

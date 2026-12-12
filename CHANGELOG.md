@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+- **Immediate `/cancel` (`at_period_end=False`) no longer suppresses `customer.subscription.deleted` post-commit callbacks.** `/cancel` records the cleared subscription id in `subscription_metadata['_paymentsvc_pending_delete']` along with `prev_plan_status` and `prev_plan_name`, so the arriving `customer.subscription.deleted` webhook still delivers the resolved `user` (with pre-cancel state) to post-commit callbacks unless the user has already started a new subscription or bought non-subscription access.
+- **Post-commit callbacks receive the refetched live subscription payload.** When `PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS` is enabled, subscription callbacks receive the normalized refetched subscription returned by Stripe rather than the stale raw event object.
+- **`/upgrade` reports `new_plan` accurately when `PAYMENTSVC_PLAN_FROM_PRICE_CONFIG=False`.** When the Stripe price carries no `plan_name` metadata and price config resolution is off, the response reports the requested `new_plan` rather than the previous `plan_name`.
+- **Payments CORS guard supports `re.Pattern` and regex string origins** instead of raising `AttributeError` on compiled patterns or stripping regex-matched origins, and tightens the `flask-cors` resource regex so sibling prefixes such as `/api/payments_v2` are not matched.
+
 ## 0.3.0
 
 ### Fixed

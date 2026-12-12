@@ -376,3 +376,87 @@ def test_signed_webhook_is_processed(client_env):
                        headers={'Stripe-Signature': f't={ts},v1={sig}'})
     assert resp.status_code == 200, resp.get_json()
     assert User.query.filter_by(stripe_customer_id='cus_signed').one().stripe_subscription_id == 'sub_signed'
+
+
+def test_cors_guard_supports_regex_and_pattern_origins_and_exact_prefix():
+    import re
+    app, db, User, payments = build_app(config={
+        'PAYMENTSVC_CORS_ORIGINS': [
+            re.compile(r'^https://preview-[a-z0-9]+\.example\.com$'),
+            r'^https://.*\.vercel\.app$',
+        ],
+    })
+
+    @app.route('/api/payments_v2/ping')
+    def sibling():
+        return 'ok'
+
+    client = app.test_client()
+    ok_re = client.get(f'{PREFIX}/plans', headers={'Origin': 'https://preview-abc123.example.com'})
+    ok_str = client.get(f'{PREFIX}/plans', headers={'Origin': 'https://my-branch.vercel.app'})
+    bad = client.get(f'{PREFIX}/plans', headers={'Origin': 'https://evil.example'})
+    assert ok_re.headers.get('Access-Control-Allow-Origin') == 'https://preview-abc123.example.com'
+    assert ok_re.headers.get('Access-Control-Allow-Credentials') == 'true'
+    assert ok_str.headers.get('Access-Control-Allow-Origin') == 'https://my-branch.vercel.app'
+    assert ok_str.headers.get('Access-Control-Allow-Credentials') == 'true'
+    assert 'Access-Control-Allow-Origin' not in bad.headers
+    sib = client.get('/api/payments_v2/ping', headers={'Origin': 'https://preview-abc123.example.com'})
+    assert sib.status_code == 200
+    assert 'Access-Control-Allow-Origin' not in sib.headers
+
+
+def test_upgrade_reports_requested_plan_when_plan_from_price_config_is_false():
+    app, db, User, payments = build_app(config={
+        'PAYMENTSVC_PLAN_FROM_PRICE_CONFIG': False,
+        'PAYMENTSVC_PLANS': {
+            'free': {'name': 'Free', 'price_id': None},
+            'pro': {'name': 'Pro', 'price_id': 'price_pro_m'},
+            'business': {'name': 'Business', 'price_id': 'price_biz_m'},
+        },
+    })
+    client = app.test_client()
+    with app.app_context():
+        user = make_user(db, User, plan_name='pro', plan_status='active',
+                         stripe_subscription_id='sub_noconf', stripe_customer_id='cus_noconf')
+        sub_after = {
+            'id': 'sub_noconf', 'customer': 'cus_noconf', 'status': 'active',
+            'items': {'data': [{'price': {'id': 'price_biz_m', 'recurring': {'interval': 'month'}, 'metadata': {}}}]},
+        }
+        with patch.object(payments.subscription_manager, 'retrieve_subscription', return_value=sub_after), \
+             patch.object(payments.subscription_manager, 'update_subscription', return_value=sub_after):
+            resp = client.post(f'{PREFIX}/upgrade', json={'plan': 'business', 'billing_interval': 'month'},
+                               headers=auth_headers(app, user))
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()['new_plan'] == 'business'
+
+
+def test_immediate_cancel_still_fires_subscription_deleted_callbacks(client_env):
+    from conftest import event
+    app, db, User, payments, client = client_env
+    wm = payments.webhook_manager
+    user = make_user(db, User, plan_name='pro', plan_status='active', stripe_subscription_id='sub_imm',
+                     stripe_customer_id='cus_imm')
+    seen = []
+    wm.register_post_commit_callback(
+        'customer.subscription.deleted',
+        lambda d, m, u: seen.append((
+            d['id'],
+            u.id if u else None,
+            getattr(u, '_prev_plan_status', None),
+            getattr(u, '_prev_plan_name', None),
+        )),
+    )
+
+    canceled = {'id': 'sub_imm', 'customer': 'cus_imm', 'status': 'canceled', 'cancel_at_period_end': False,
+                'items': {'data': [{'price': {'id': 'price_pro_month', 'recurring': {'interval': 'month'}}}]}}
+    with patch.object(payments.subscription_manager, 'cancel_subscription', return_value=canceled):
+        resp = client.post(f'{PREFIX}/cancel', json={'at_period_end': False}, headers=auth_headers(app, user))
+    assert resp.status_code == 200
+
+    assert wm.process_event(event('customer.subscription.deleted', canceled)) is True
+    assert seen == [('sub_imm', user.id, 'active', 'pro')]
+    db.session.expire_all()
+    fresh = User.query.get(user.id)
+    assert fresh.plan_status == 'canceled'
+    assert fresh.stripe_subscription_id is None
+    assert '_paymentsvc_pending_delete' not in (fresh.subscription_metadata or {})

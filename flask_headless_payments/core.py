@@ -8,6 +8,7 @@ Main PaymentSvc extension class.
 from flask import Flask
 from typing import Optional, Dict, Any
 import logging
+import re
 import stripe
 
 logger = logging.getLogger(__name__)
@@ -482,7 +483,9 @@ class PaymentSvc:
 
         # Scope to this blueprint's routes. Registering on the whole app
         # used to override the host app's own CORS policy for every route.
-        resource = f"{self.url_prefix.rstrip('/')}/*"
+        # Exact boundary regex prevents /api/payments from matching /api/payments_v2.
+        prefix_clean = self.url_prefix.rstrip('/')
+        resource = rf"^{re.escape(prefix_clean)}(?:/.*)?$"
         CORS(
             app,
             resources={resource: {'origins': cors_origins}},
@@ -516,8 +519,29 @@ class PaymentSvc:
         from flask import request
 
         prefix = self.url_prefix.rstrip('/')
-        allowed = {o.rstrip('/').lower() for o in cors_origins if o != '*'}
         wildcard = '*' in cors_origins
+        literal_allowed = set()
+        regex_allowed = []
+        _regex_hints = set('*+?^$[](){}|\\')
+        for entry in cors_origins:
+            if entry == '*':
+                continue
+            if isinstance(entry, re.Pattern):
+                regex_allowed.append(entry)
+            elif isinstance(entry, str):
+                if any(ch in _regex_hints for ch in entry):
+                    try:
+                        regex_allowed.append(re.compile(entry, re.IGNORECASE))
+                    except re.error:
+                        literal_allowed.add(entry.rstrip('/').lower())
+                else:
+                    literal_allowed.add(entry.rstrip('/').lower())
+
+        def _origin_permitted(raw_origin: str) -> bool:
+            normalized = raw_origin.rstrip('/').lower()
+            if normalized in literal_allowed:
+                return True
+            return any(pat.match(raw_origin) or pat.match(normalized) for pat in regex_allowed)
 
         def _payments_cors_guard(response):
             path = request.path or ''
@@ -526,8 +550,8 @@ class PaymentSvc:
             if wildcard:
                 response.headers.pop('Access-Control-Allow-Credentials', None)
                 return response
-            origin = (request.headers.get('Origin') or '').rstrip('/').lower()
-            if origin and origin not in allowed:
+            raw_origin = (request.headers.get('Origin') or '').strip()
+            if raw_origin and not _origin_permitted(raw_origin):
                 response.headers.pop('Access-Control-Allow-Origin', None)
                 response.headers.pop('Access-Control-Allow-Credentials', None)
             return response

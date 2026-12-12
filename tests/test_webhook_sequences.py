@@ -567,3 +567,20 @@ def test_callbacks_receive_normalized_classic_keys(env):
     assert wm.process_event(event('invoice.payment_succeeded', inv))
     assert seen['subscription'] == 'sub_norm'
     assert seen['payment_intent'] == 'pi_norm'
+
+
+def test_callbacks_receive_refetched_subscription_data(env):
+    app, db, User, payments = env
+    wm = payments.webhook_manager
+    make_user(db, User, stripe_customer_id='cus_refetch', stripe_subscription_id='sub_refetch',
+              plan_status='trialing', plan_name='pro')
+    seen = []
+    wm.register_post_commit_callback('customer.subscription.updated', lambda d, m, u: seen.append(dict(d)))
+
+    stale = flexible_subscription('sub_refetch', 'cus_refetch', status='trialing', start=1000, end=2000)
+    live = flexible_subscription('sub_refetch', 'cus_refetch', status='active', start=3000, end=9000)
+    with patch('stripe.Subscription.retrieve', return_value=live):
+        assert wm.process_event(event('customer.subscription.updated', stale)) is True
+    assert len(seen) == 1
+    assert seen[0]['status'] == 'active'
+    assert seen[0]['current_period_end'] == 9000

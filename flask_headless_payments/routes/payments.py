@@ -722,6 +722,8 @@ def create_payment_blueprint(
             # end when the client asked for an immediate cancel.
             at_period_end = _as_bool(_json_body().get('at_period_end'), default=True)
             sub_id = user.stripe_subscription_id
+            prev_status = getattr(user, 'plan_status', None)
+            prev_plan = getattr(user, 'plan_name', None)
 
             subscription = as_plain(subscription_manager.cancel_subscription(
                 subscription_id=sub_id,
@@ -733,9 +735,18 @@ def create_payment_blueprint(
             if subscription.get('status') in ('canceled', 'incomplete_expired'):
                 # Immediate cancel: mirror customer.subscription.deleted so
                 # the user is not left pointing at a dead subscription until
-                # the webhook arrives.
+                # the webhook arrives, and record the deleted subscription id so
+                # the incoming webhook still fires post-commit callbacks.
                 user.plan_status = 'canceled'
                 user.stripe_subscription_id = None
+                if hasattr(user, 'subscription_metadata'):
+                    meta = dict(getattr(user, 'subscription_metadata', None) or {})
+                    meta['_paymentsvc_pending_delete'] = {
+                        'sub_id': sub_id,
+                        'prev_plan_status': prev_status,
+                        'prev_plan_name': prev_plan,
+                    }
+                    user.subscription_metadata = meta
             _db().session.commit()
 
             return jsonify({
@@ -823,13 +834,17 @@ def create_payment_blueprint(
                 )
 
             # plan_name comes from the subscription Stripe returned (price
-            # metadata or the plan config), not from the request body.
+            # metadata or the plan config), not from the request body. When
+            # PAYMENTSVC_PLAN_FROM_PRICE_CONFIG is False and the price carries
+            # no plan_name metadata, update_user_subscription leaves
+            # user.plan_name unchanged, so report the requested new_plan.
+            resolved_plan, _, _ = subscription_manager.resolve_plan(subscription)
             subscription_manager.update_user_subscription(user.id, subscription)
             fresh = user_model.query.get(user.id) or user
 
             return jsonify({
                 'message': 'Subscription updated successfully',
-                'new_plan': getattr(fresh, 'plan_name', None) or new_plan,
+                'new_plan': (getattr(fresh, 'plan_name', None) if resolved_plan else None) or new_plan,
                 'billing_interval': interval,
                 'status': subscription.get('status'),
             }), 200
