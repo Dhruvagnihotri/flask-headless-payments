@@ -555,8 +555,13 @@ def test_metadata_linking_requires_matching_app_stamp(app_id_env):
     assert payments.payment_model.query.filter_by(stripe_payment_intent_id='pi_unstamped').count() == 0
 
 
-def test_without_app_id_pi_metadata_fallback_only_for_customerless(env):
-    app, db, User, payments = env
+def test_without_app_id_pi_metadata_fallback_only_for_customerless():
+    app, db, User, payments = build_app(config={'PAYMENTSVC_TRUST_METADATA_USER_ID': False})
+    with app.app_context():
+        _strict_metadata_fallback(db, User, payments)
+
+
+def _strict_metadata_fallback(db, User, payments):
     wm = payments.webhook_manager
     user = make_user(db, User)
     assert wm.process_event(event('payment_intent.succeeded',

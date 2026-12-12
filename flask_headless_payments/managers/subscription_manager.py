@@ -529,6 +529,10 @@ class SubscriptionManager:
         first_price = None
         config_plan = None
         config_price = None
+        # PAYMENTSVC_PLAN_FROM_PRICE_CONFIG=False restores the 0.2.x rule
+        # (price metadata only) for apps whose callbacks assign plan_name.
+        use_config = self.plan_manager is not None and bool(
+            self.config.get('PAYMENTSVC_PLAN_FROM_PRICE_CONFIG', True))
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -543,7 +547,7 @@ class SubscriptionManager:
             meta_plan = price_meta.get('plan_name') if isinstance(price_meta, dict) else None
             if meta_plan:
                 return meta_plan, price, self._interval_for(price)
-            if config_plan is None and self.plan_manager is not None:
+            if config_plan is None and use_config:
                 config_plan = self.plan_manager.plan_for_price_id(object_id(price))
                 if config_plan:
                     config_price = price

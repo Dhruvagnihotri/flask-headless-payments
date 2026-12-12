@@ -33,6 +33,11 @@ DEFAULT_CONFIG = {
     # stamped with metadata.app=<value>, and webhook objects carrying a
     # different metadata.app are ignored.
     'PAYMENTSVC_APP_ID': None,
+    # Without PAYMENTSVC_APP_ID: may metadata.user_id identify the user of a
+    # PaymentIntent / invoice / Checkout Session whose Stripe customer is not
+    # on file (Checkout created it moments ago)? True is the 0.2.x behavior.
+    # False trusts metadata only on customerless objects.
+    'PAYMENTSVC_TRUST_METADATA_USER_ID': True,
 
     # Feature flags. PAYMENTSVC_ENABLE_USAGE_TRACKING is read by the
     # track_usage decorator (decorators.py).
@@ -87,6 +92,12 @@ DEFAULT_CONFIG = {
     # webhook so out-of-order events can never roll state back. Costs one
     # API call per event; falls back to the payload if the call fails.
     'PAYMENTSVC_WEBHOOK_REFETCH_SUBSCRIPTIONS': True,
+    # When no price on a subscription carries plan_name metadata, set
+    # plan_name from the plan config (PlanManager.plan_for_price_id). False
+    # restores the 0.2.x rule (price metadata only) for apps whose callbacks
+    # assign plan_name themselves and detect plan changes by comparing
+    # against it. Callbacks can also read user._prev_plan_name.
+    'PAYMENTSVC_PLAN_FROM_PRICE_CONFIG': True,
     # A failing post-commit callback marks the event for retry and returns
     # 500 so Stripe redelivers it; only the failed callbacks run again.
     'PAYMENTSVC_RETRY_FAILED_CALLBACKS': True,

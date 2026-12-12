@@ -69,6 +69,10 @@ _GENERIC_DESCRIPTIONS = (
     'Invoice payment failed',
 )
 
+#: Payment statuses set after the money moved (charge.refunded,
+#: charge.dispute.created). Payment success/failure events never overwrite them.
+_POST_SETTLEMENT_STATUSES = ('refunded', 'partially_refunded', 'disputed')
+
 #: How far back to look for a one-time Payment row that an invoice without a
 #: resolvable PaymentIntent should be attached to.
 _ONE_TIME_MATCH_WINDOW = timedelta(minutes=15)
@@ -318,13 +322,20 @@ class WebhookManager:
         """May ``metadata.user_id`` identify the user for this object?
 
         With PAYMENTSVC_APP_ID set the object must carry our app stamp.
-        Without it, only objects that have no Stripe customer at all qualify
-        (a customerless one-time purchase): an object whose customer we do
-        not know is more likely another app's than ours.
+        Without it, customerless objects always qualify, and objects whose
+        customer is not on file qualify unless
+        PAYMENTSVC_TRUST_METADATA_USER_ID is False. That second case is
+        common for a single app: Checkout creates a new Customer for a
+        payment-mode session with invoice creation (or
+        ``customer_creation='always'``) before the app has stored it, and
+        0.2.x linked those payments by ``metadata.user_id``. On a Stripe
+        account shared with another app, set PAYMENTSVC_APP_ID instead.
         """
         if self.app_id:
             return metadata_app(obj) == self.app_id
-        return not object_id(obj.get('customer'))
+        if not object_id(obj.get('customer')):
+            return True
+        return bool(self.config.get('PAYMENTSVC_TRUST_METADATA_USER_ID', True))
 
     # -- processing -------------------------------------------------------
 
@@ -480,6 +491,8 @@ class WebhookManager:
                 user._prev_plan_status = resume.get('prev_plan_status')
             if 'prev_cancel_at_period_end' in resume:
                 user._prev_cancel_at_period_end = resume.get('prev_cancel_at_period_end')
+            if 'prev_plan_name' in resume:
+                user._prev_plan_name = resume.get('prev_plan_name')
         failures = self._run_post_commit_callbacks(event_type, event_data, user, only=resume.get('failed'))
         return self._settle_callback_failures(event_id, user, failures)
 
@@ -498,6 +511,8 @@ class WebhookManager:
                 info['prev_plan_status'] = user._prev_plan_status
             if hasattr(user, '_prev_cancel_at_period_end'):
                 info['prev_cancel_at_period_end'] = bool(user._prev_cancel_at_period_end)
+            if hasattr(user, '_prev_plan_name'):
+                info['prev_plan_name'] = user._prev_plan_name
         details = '; '.join(f"{f['name']}: {f['error']}" for f in failures)
         try:
             row = self.webhook_event_model.query.filter_by(
@@ -1085,9 +1100,10 @@ class WebhookManager:
             return None
         subscription = self._maybe_refetch_subscription(subscription)
         # Pre-update state for post-commit callbacks, so they can detect
-        # transitions (trial -> active, cancel scheduled or undone).
-        # Underscore attributes are not persisted by SQLAlchemy.
+        # transitions (trial -> active, cancel scheduled or undone, plan
+        # change). Underscore attributes are not persisted by SQLAlchemy.
         user._prev_plan_status = getattr(user, 'plan_status', None)
+        user._prev_plan_name = getattr(user, 'plan_name', None)
         user._prev_cancel_at_period_end = bool(getattr(user, 'cancel_at_period_end', False))
         if self._should_apply_subscription(user, subscription, context=ledger_type):
             self.subscription_manager.update_user_subscription(user.id, subscription, commit=False)
@@ -1132,6 +1148,7 @@ class WebhookManager:
         # can classify churn (trial vs paid). Underscore attributes are not
         # persisted by SQLAlchemy.
         user._prev_plan_status = user.plan_status
+        user._prev_plan_name = getattr(user, 'plan_name', None)
 
         if deleted_id and current_id != deleted_id:
             # Either the customer already moved to another subscription, or
@@ -1230,6 +1247,13 @@ class WebhookManager:
                 logger.info(
                     f"Keeping succeeded Payment {getattr(existing, 'id', None)}: ignoring late failure "
                     f"for payment_intent={payment_intent_id!r} invoice={invoice_id!r}"
+                )
+            elif prev_status in _POST_SETTLEMENT_STATUSES:
+                # A refund or dispute happened after the payment settled; a
+                # late or redelivered success/failure event must not erase it.
+                logger.info(
+                    f"Keeping {prev_status} Payment {getattr(existing, 'id', None)}: ignoring late "
+                    f"{status!r} for payment_intent={payment_intent_id!r} invoice={invoice_id!r}"
                 )
             else:
                 existing.status = status
@@ -1451,7 +1475,7 @@ class WebhookManager:
             row.receipt_url = receipt
         if status == 'succeeded' and row.status == 'failed':
             row.status = 'succeeded'
-        elif status == 'failed' and row.status not in ('succeeded',):
+        elif status == 'failed' and row.status not in ('succeeded', *_POST_SETTLEMENT_STATUSES):
             row.status = 'failed'
         if commit:
             self.db.session.commit()

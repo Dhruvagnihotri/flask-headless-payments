@@ -50,7 +50,13 @@ def _no_stripe_network(monkeypatch):
     calls the package makes on its own (subscription refetch, open-session
     listing, ...) fail like an outage unless a test patches them."""
     import stripe
-    monkeypatch.setattr(stripe, 'InvoicePayment', _NoInvoicePayments, raising=False)
+    if getattr(stripe, 'InvoicePayment', None) is not None:
+        # Patch the method, not the class: some stripe-python versions build
+        # their object-type registry from the module's resource classes, and
+        # a stand-in class without OBJECT_NAME breaks Webhook.construct_event.
+        monkeypatch.setattr(stripe.InvoicePayment, 'list', _NoInvoicePayments.list)
+    else:
+        monkeypatch.setattr(stripe, 'InvoicePayment', _NoInvoicePayments, raising=False)
     monkeypatch.setattr(stripe.Subscription, 'retrieve', _offline)
     monkeypatch.setattr(stripe.checkout.Session, 'list', _offline)
     monkeypatch.setattr(stripe.checkout.Session, 'list_line_items', _offline)
